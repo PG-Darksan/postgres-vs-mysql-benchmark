@@ -10,11 +10,17 @@
   const state = {
     data: null,
     plans: null,
+    poly: null,
     profile: "default",
     oltpMetric: "p50_ms",
     connMode: "warm",
     concMode: "read_only",
     explainQuery: "q2_join_group",
+    polyCat: "all",
+    polyMemMode: "idle_fresh",
+    polyOltpMode: "pk_point_lookup",
+    polyConcMode: "read_only",
+    polyAnaMode: "q2_join_group",
     selectedPriorities: new Set(["analytics", "json_search"]),
   };
 
@@ -1208,15 +1214,458 @@
     ["トランザクション分離", "標準 READ COMMITTED（MVCC非ロック読取）", "標準 REPEATABLE READ（Next-Key Lockでギャップロック）"],
   ];
 
+  /* ---------- Section 08: Polyglot 6-DB (RDBMS vs NoSQL vs NewSQL) ---------- */
+
+  const POLY_META = [
+    { id: "postgresql", short: "PostgreSQL 16", group: "RDBMS", badgeCls: "rdbms", color: "var(--pg)", role: "単一ノードRDBMS (Tuned 1GB)" },
+    { id: "mysql", short: "MySQL 8.0", group: "RDBMS", badgeCls: "rdbms", color: "var(--my)", role: "単一ノードRDBMS (InnoDB 1GB)" },
+    { id: "redis", short: "Redis 7.0", group: "NoSQL", badgeCls: "nosql", color: "var(--rd)", role: "インメモリKVS (RAM常駐)" },
+    { id: "mongodb", short: "MongoDB 8.0", group: "NoSQL", badgeCls: "nosql", color: "var(--mg)", role: "ドキュメント型 (WiredTiger 1GB)" },
+    { id: "cockroachdb_1n", short: "CockroachDB 1N", group: "NewSQL", badgeCls: "newsql", color: "var(--cr1)", role: "分散SQL PG互換 (1ノード)" },
+    { id: "cockroachdb_3n", short: "CockroachDB 3N Raft", group: "NewSQL", badgeCls: "newsql", color: "var(--cr3)", role: "分散SQL 3ノードRaft合意" },
+    { id: "tidb", short: "TiDB v8.5 Stack", group: "NewSQL", badgeCls: "newsql", color: "var(--ti)", role: "分散SQL MySQL互換 (PD+TiKV+TiDB)" },
+  ];
+
+  function filteredPolyEngines() {
+    if (!state.poly?.engines) return [];
+    return POLY_META.filter((m) => {
+      if (!state.poly.engines[m.id]) return false;
+      if (state.polyCat === "all") return true;
+      return m.group === state.polyCat;
+    });
+  }
+
+  function renderPolyBarList(rows, { logScale = false } = {}) {
+    const validVals = rows.filter((r) => r.value !== null && r.value !== undefined && r.value > 0).map((r) => r.value);
+    const maxV = Math.max(...validVals, 1e-6);
+    const maxLog = Math.log10(maxV + 1);
+
+    return `
+      <div class="poly-bar-list">
+        ${rows
+          .map((r) => {
+            if (r.value === null || r.value === undefined) {
+              return `
+                <div class="poly-bar-row">
+                  <div class="poly-eng-meta">
+                    <span class="poly-dot" style="background:${r.color}; opacity:0.45;"></span>
+                    <span class="poly-eng-name">${esc(r.name)}</span>
+                  </div>
+                  <div class="poly-rail"><div style="font-size:11px; color:var(--text-muted); padding:0 8px; line-height:14px;">${esc(r.naText || "対象外 / 非対応")}</div></div>
+                  <div class="poly-val" style="color:var(--text-muted);">N/A</div>
+                </div>`;
+            }
+            const pct = logScale
+              ? Math.max(3, (Math.log10(Math.max(r.value, 0) + 1) / Math.max(maxLog, 1e-6)) * 100)
+              : Math.max(2, (Math.max(r.value, 0) / maxV) * 100);
+            const sub = r.sub ? `<div class="poly-subnote">${esc(r.sub)}</div>` : "";
+            return `
+              <div class="poly-bar-row">
+                <div class="poly-eng-meta">
+                  <span class="poly-dot" style="background:${r.color};"></span>
+                  <span class="poly-eng-name" title="${esc(r.name)}">${esc(r.name)}</span>
+                </div>
+                <div class="poly-rail"><div class="poly-fill" style="width:${pct.toFixed(1)}%; background:${r.color};"></div></div>
+                <div class="poly-val">${esc(r.text)}</div>
+                ${sub}
+              </div>`;
+          })
+          .join("")}
+      </div>
+    `;
+  }
+
+  function renderPolyglotSection() {
+    if (!state.poly?.engines) return;
+    renderPolyLeaderboard();
+    renderPolyMemory();
+    renderPolyOltp();
+    renderPolyConcurrency();
+    renderPolyAnalytics();
+    renderPolyParadigmTable();
+  }
+
+  function renderPolyLeaderboard() {
+    const engines = filteredPolyEngines();
+    const rowsHtml = engines
+      .map((m) => {
+        const e = state.poly.engines[m.id];
+        const peakRead = Math.max(...e.concurrency.read_only.map((x) => x.ops_per_sec));
+        const peakMix = Math.max(...e.concurrency.mixed_rw.map((x) => x.ops_per_sec));
+        const q2 = e.analytics?.q2_join_group ? fmtMs(e.analytics.q2_join_group.p50_ms) : "—";
+        const acidMs = e.oltp.single_insert_acid ? fmtMs(e.oltp.single_insert_acid.p50_ms) : "—";
+        const connDelta = e.memory.marginal_pss_mb_per_conn;
+        const connStr = connDelta <= 0 ? "< 0.05 MB" : `+${connDelta.toFixed(3)} MB`;
+        return `
+          <tr>
+            <td>
+              <div style="display:flex; align-items:center; gap:8px;">
+                <span class="poly-dot" style="background:${m.color};"></span>
+                <div>
+                  <strong>${esc(m.short)}</strong>
+                  <div style="font-size:11px; color:var(--text-muted);">${esc(m.role)}</div>
+                </div>
+              </div>
+            </td>
+            <td><span class="cat-badge ${m.badgeCls}">${esc(m.group)}</span></td>
+            <td class="num">${fmtNum(e.memory.idle_fresh.pss_mb, 1)} MB</td>
+            <td class="num">${fmtNum(e.memory.idle_loaded.pss_mb, 1)} MB</td>
+            <td class="num">${connStr}</td>
+            <td class="num">${fmtMs(e.oltp.pk_point_lookup.p50_ms)}</td>
+            <td class="num">${acidMs}</td>
+            <td class="num">${fmtInt(peakRead)} / ${fmtInt(peakMix)}</td>
+            <td class="num">${q2}</td>
+          </tr>`;
+      })
+      .join("");
+
+    $("#poly-leaderboard-table").innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>データベース構成</th>
+            <th>分類</th>
+            <th class="num">起動時PSS</th>
+            <th class="num">投入後PSS</th>
+            <th class="num">1接続増分</th>
+            <th class="num">PK参照 p50</th>
+            <th class="num">ACID書込 p50</th>
+            <th class="num">最高 Read / Mix (ops/s)</th>
+            <th class="num">3表JOIN Q2</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    `;
+  }
+
+  function renderPolyMemory() {
+    const engines = filteredPolyEngines();
+    const mode = state.polyMemMode;
+    const subMap = {
+      idle_fresh: "起動直後の実物理メモリ PSS (MB) — データ投入前の常駐フットプリント",
+      idle_loaded: "50万行ロード後の実物理メモリ PSS (MB) — Redisは全データRAM保持、NewSQLは分散層＋LSM常駐",
+      per_conn: "1接続あたりの実メモリ増加量 (MB/接続) — OSプロセス型 vs スレッド型 vs Goゴルーチン/epoll型",
+      connect_ms: "新規TCP接続確立遅延 (connect → ping/SELECT 1 → close の p50 ms)",
+    };
+    $("#poly-mem-sub").textContent = subMap[mode];
+
+    const rows = engines.map((m) => {
+      const e = state.poly.engines[m.id];
+      if (mode === "idle_fresh") {
+        let sub = `${e.memory.idle_fresh.processes} proc / ${e.memory.idle_fresh.threads} thr`;
+        if (m.id === "tidb" && e.memory.component_fresh_pss_mb) {
+          const c = e.memory.component_fresh_pss_mb;
+          sub = `PD ${c.pd} + TiKV ${c.tikv} + TiDB ${c.tidb} MB`;
+        } else if (m.id === "cockroachdb_3n" && e.memory.per_node_fresh_pss_mb) {
+          sub = `3ノード合算 (${e.memory.per_node_fresh_pss_mb.map((x) => x.toFixed(0)).join(" + ")} MB)`;
+        } else if (m.id === "postgresql" && e.memory.idle_fresh_default_mb) {
+          sub += `（Default 128MB時: ${e.memory.idle_fresh_default_mb} MB）`;
+        }
+        return { name: m.short, color: m.color, value: e.memory.idle_fresh.pss_mb, text: `${fmtNum(e.memory.idle_fresh.pss_mb, 1)} MB`, sub };
+      }
+      if (mode === "idle_loaded") {
+        let sub = `ディスク: ${fmtNum(e.bulk_load.datadir_total_mb, 1)} MB`;
+        if (m.id === "redis") sub = "全50万行＋副索引SetをRAM保持（ディスク0MB）";
+        if (m.id === "tidb" && e.memory.component_loaded_pss_mb) {
+          const c = e.memory.component_loaded_pss_mb;
+          sub = `PD ${c.pd} + TiKV ${c.tikv} + TiDB ${c.tidb} MB (OLTP安定時は3.68GB)`;
+        }
+        return { name: m.short, color: m.color, value: e.memory.idle_loaded.pss_mb, text: `${fmtNum(e.memory.idle_loaded.pss_mb, 1)} MB`, sub };
+      }
+      if (mode === "per_conn") {
+        const v = Math.max(0.005, e.memory.marginal_pss_mb_per_conn);
+        const txt = e.memory.marginal_pss_mb_per_conn <= 0 ? "< 0.05 MB" : `+${e.memory.marginal_pss_mb_per_conn.toFixed(3)} MB`;
+        const modelMap = {
+          postgresql: "OSプロセス (fork) — 高接続時はPgBouncer併用が必須",
+          mysql: "OSスレッド — 直接多接続に強い",
+          redis: "単一スレッド epoll イベントループ (約9KB/接続)",
+          mongodb: "スレッド型 (WiredTiger)",
+          cockroachdb_1n: "Goゴルーチン多重化 (約57KB/接続)",
+          cockroachdb_3n: "3ノード分散 Goゴルーチン (約38KB/接続)",
+          tidb: "Goゴルーチン多重化 (GC回収で増分ごく僅少)",
+        };
+        return { name: m.short, color: m.color, value: v, text: txt, sub: modelMap[m.id] };
+      }
+      return {
+        name: m.short,
+        color: m.color,
+        value: e.memory.connect_p50_ms,
+        text: fmtMs(e.memory.connect_p50_ms),
+        sub: `p95: ${fmtMs(e.memory.connect_p95_ms)}`,
+      };
+    });
+
+    const insightMap = {
+      idle_fresh: `<strong>起動時メモリの最大 464倍差：</strong> 単一バイナリの Redis はわずか <strong>5.7 MB</strong>、PostgreSQL は <strong>22.5〜51.8 MB</strong> であるのに対し、分散SQL（NewSQL）は Raft 合意・分散メタデータ・Rust/Goランタイムを常駐させるため CockroachDB 3ノードで <strong>1.05 GB</strong>、SQL/ストレージ分離型の TiDB スタックでは起動直後だけで <strong>2.64 GB</strong> を消費します。`,
+      idle_loaded: `<strong>RAM常駐 vs ディスク指向の逆転：</strong> Redis は起動時 5.7 MB から 50万行投入で <strong>131.8 MB</strong> へ比例増加（全データがRAMに乗るためデータ量に比例してRAMが必要）。TiDB は 50万行のバルク書込直後に Go ヒープが一時 <strong>4.62 GB</strong> まで膨らみ、定常OLTP時は約 3.68 GB で安定します。`,
+      per_conn: `<strong>接続モデルの3類型：</strong> OSプロセス型の PostgreSQL（<strong>+1.30 MB/接続</strong>）に対し、スレッド型の MySQL/MongoDB（<strong>+0.27〜0.39 MB</strong>）、そして Goゴルーチン／epoll 型の CockroachDB・TiDB・Redis（<strong>0.01〜0.06 MB</strong>）と、接続あたりのメモリ単価に20〜140倍の開きがあります。`,
+      connect_ms: `<strong>新規接続の軽さ：</strong> スレッド型の MySQL（<strong>0.85 ms</strong>）と単一イベントループの Redis（<strong>1.27 ms</strong>）が最速。Go系NewSQL（約 2.3〜2.5 ms）がそれに続き、OSプロセスを fork する PostgreSQL（<strong>4.58 ms</strong>）と MongoDB のトポロジ確認付きクライアント（<strong>6.80 ms</strong>）はプーリング前提の設計が重要です。`,
+    };
+
+    $("#poly-memory-panel").innerHTML = `
+      ${renderPolyBarList(rows)}
+      <div class="callout">${insightMap[mode]}</div>
+    `;
+  }
+
+  function renderPolyOltp() {
+    const engines = filteredPolyEngines();
+    const mode = state.polyOltpMode;
+    const subMap = {
+      pk_point_lookup: "主キー点参照 p50 レイテンシ (ms) — 低いほど高速",
+      secondary_idx_lookup: "セカンダリ索引参照 (WHERE user_id = ?) p50 レイテンシ (ms)",
+      single_insert_acid: "厳密ディスク永続化（fsync / Journal / Raft合意）付き単一行INSERT p50 (ms)",
+      point_update_non_indexed: "単一行UPDATE（厳密永続化・RedisはRAM）p50 (ms)",
+      bulk_rps: "バルクロード処理速度 (rows/sec) — 高いほど高速",
+    };
+    $("#poly-oltp-sub").textContent = subMap[mode];
+
+    const rows = engines.map((m) => {
+      const e = state.poly.engines[m.id];
+      if (mode === "bulk_rps") {
+        return {
+          name: m.short,
+          color: m.color,
+          value: e.bulk_load.orders_rows_per_sec,
+          text: `${fmtInt(e.bulk_load.orders_rows_per_sec)} /s`,
+          sub: m.id === "cockroachdb_3n" ? "5万行 × 3レプリカRaft同期複製" : "50万行 orders 投入速度",
+        };
+      }
+      const stat = e.oltp[mode];
+      let sub = stat ? `p95: ${fmtMs(stat.p95_ms)} · ${fmtNum(stat.ops_per_sec, 1)} ops/s` : "";
+      if (mode === "single_insert_acid") {
+        if (m.id === "redis") sub = `AOF always強制時 (${fmtNum(stat.ops_per_sec, 1)}/s)｜既定RAM書込は 0.159ms (5,605/s)`;
+        if (m.id === "mongodb") sub = `w:1, j:true 厳密ジャーナル｜既定 j:false は 0.516ms (1,846/s)`;
+        if (m.id === "mysql") sub = `Redo+Binlog 2PC同期｜skip-log-bin時は 6.91ms (135/s)`;
+        if (m.id === "cockroachdb_3n") sub = `3ノードRaft過半数合意 fsync (1N比 3.4x遅延)`;
+      }
+      return {
+        name: m.short,
+        color: m.color,
+        value: stat ? stat.p50_ms : null,
+        text: stat ? fmtMs(stat.p50_ms) : "N/A",
+        sub,
+      };
+    });
+
+    const noteHtml =
+      mode === "single_insert_acid"
+        ? `<strong>永続性と分散合意（Raft）の実測トレードオフ：</strong> RAM書込の Redis（<strong>0.16ms</strong>）や非同期ジャーナルの MongoDB既定（<strong>0.52ms</strong>）は超高速ですが、厳密なディスク同期を強制すると Redis AOF always で <strong>7.30ms（46倍）</strong>、MongoDB <code>j:true</code> で <strong>4.07ms（7.9倍）</strong> へ変化します。さらに分散SQLでは CockroachDB 1ノード（<strong>6.47ms</strong>）から 3ノードRaft合意（<strong>22.10ms</strong>）へ <strong>3.4倍</strong> のネットワーク＆過半数fsyncコストが上乗せされます。`
+        : mode === "pk_point_lookup"
+        ? `<strong>単一ノード vs 分散層のレイテンシ境界：</strong> インメモリの Redis（<strong>0.16ms</strong>）とローカル共有メモリの RDBMS（PG <strong>0.19ms</strong> / MySQL <strong>0.22ms</strong>）はサブミリ秒の前半で応答します。NewSQL（CockroachDB <strong>0.98ms</strong> / TiDB <strong>1.08ms</strong>）はSQL層からKV/LSM層への分散ルーティング・MVCC解決が入るため約 <strong>1ms前後</strong>（RDBMSの約5倍）がベース遅延となります。`
+        : `<strong>ワークロードごとの適性：</strong> バルク投入は PostgreSQL <code>COPY</code>（<strong>13.9万行/秒</strong>）が群を抜きます。セカンダリ索引検索では Redis はアプリ側で逆引き Set を管理して2往復（<code>SMEMBERS</code>→パイプライン<code>HGETALL</code>）する必要があり、SQL系の最適化されたB-Tree索引（PG <strong>0.22ms</strong>）が優位です。`;
+
+    $("#poly-oltp-panel").innerHTML = `
+      ${renderPolyBarList(rows, { logScale: mode === "single_insert_acid" })}
+      <div class="callout amber">${noteHtml}</div>
+    `;
+  }
+
+  function renderPolyConcurrency() {
+    const engines = filteredPolyEngines();
+    const mode = state.polyConcMode;
+    $("#poly-conc-sub").textContent =
+      mode === "read_only"
+        ? "Read-Only OLTP (ops/sec) — 70% PK参照 + 30% user_id検索（1〜32クライアント並列）"
+        : "Mixed OLTP (ops/sec) — 70% 読取 / 20% 更新 / 10% 挿入（RedisはRAM、他は厳密永続化）";
+
+    const xLabels = ["1c", "4c", "8c", "16c", "32c"];
+    const series = engines.map((m) => {
+      const list = state.poly.engines[m.id].concurrency[mode];
+      return {
+        color: m.color,
+        dashed: m.id === "cockroachdb_3n",
+        values: list.map((d) => d.ops_per_sec),
+        showLabels: false,
+      };
+    });
+
+    $("#poly-conc-legend").innerHTML = engines
+      .map((m) => {
+        const list = state.poly.engines[m.id].concurrency[mode];
+        const peak = Math.max(...list.map((d) => d.ops_per_sec));
+        return `<span class="poly-legend-item"><span class="poly-dot" style="background:${m.color};"></span>${esc(m.short)} <span class="mono" style="color:var(--text-muted);">(最大 ${fmtInt(peak)}/s)</span></span>`;
+      })
+      .join("");
+
+    // Render crisp multi-series chart + rightmost endpoint value labels via collision-free solver
+    const W = 580;
+    const H = 285;
+    const padL = 70;
+    const padR = 76;
+    const padT = 22;
+    const padB = 36;
+    const insetX = 20;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const innerW = Math.max(plotW - insetX * 2, 10);
+
+    const allVals = series.flatMap((s) => s.values);
+    const yMax = Math.max(...allVals, 1) * 1.12;
+    const xFor = (i) => padL + insetX + (i / (xLabels.length - 1)) * innerW;
+    const yFor = (v) => padT + plotH - (v / yMax) * plotH;
+
+    let svg = "";
+    for (let t = 0; t <= 4; t++) {
+      const val = (yMax * t) / 4;
+      const y = yFor(val);
+      svg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR + 8}" y2="${y.toFixed(1)}" class="svg-grid"/>`;
+      svg += `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" class="svg-label">${fmtInt(val)}</text>`;
+    }
+    svg += `<line x1="${padL}" y1="${padT + plotH}" x2="${W - padR + 8}" y2="${padT + plotH}" class="svg-axis"/>`;
+    xLabels.forEach((lbl, i) => {
+      svg += `<text x="${xFor(i).toFixed(1)}" y="${H - 11}" text-anchor="middle" class="svg-label">${lbl}</text>`;
+    });
+
+    const rightLabels = [];
+    series.forEach((s) => {
+      const pts = s.values.map((v, i) => `${xFor(i).toFixed(1)},${yFor(v).toFixed(1)}`).join(" ");
+      const dash = s.dashed ? `stroke-dasharray="5 4"` : "";
+      svg += `<polyline fill="none" stroke="${s.color}" stroke-width="2.4" ${dash} points="${pts}"/>`;
+      s.values.forEach((v, i) => {
+        svg += `<circle cx="${xFor(i).toFixed(1)}" cy="${yFor(v).toFixed(1)}" r="3.4" fill="${s.color}" stroke="var(--surface)" stroke-width="1.3"/>`;
+      });
+      const lastV = s.values[s.values.length - 1];
+      rightLabels.push({ y: yFor(lastV), color: s.color, text: fmtInt(lastV) });
+    });
+
+    // Collision-free right-edge endpoint labels
+    rightLabels.sort((a, b) => a.y - b.y);
+    for (let k = 1; k < rightLabels.length; k++) {
+      if (rightLabels[k].y < rightLabels[k - 1].y + 16) {
+        rightLabels[k].y = rightLabels[k - 1].y + 16;
+      }
+    }
+    const maxY = padT + plotH + 2;
+    if (rightLabels.length && rightLabels[rightLabels.length - 1].y > maxY) {
+      const shift = rightLabels[rightLabels.length - 1].y - maxY;
+      rightLabels.forEach((r) => { r.y -= shift; });
+    }
+    rightLabels.forEach((r) => {
+      svg += `<text x="${(xFor(xLabels.length - 1) + 10).toFixed(1)}" y="${(r.y + 3.5).toFixed(1)}" text-anchor="start" class="svg-val-label" fill="${r.color}">${r.text}</text>`;
+    });
+
+    $("#poly-conc-chart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="6大DB並列スループットグラフ">${svg}</svg>`;
+
+    $("#poly-conc-note").innerHTML =
+      mode === "read_only"
+        ? `<strong>マルチコア活用の差：</strong> 4 vCPU 環境では PostgreSQL（最大 <strong>16,424 ops/s</strong>）と MySQL（最大 <strong>15,113 ops/s</strong>）が約 2.5コアを効率良く使い切り首位。Redis は単一イベントループのため CPU 消費が約 0.5コアで頭打ち（最大 <strong>12,233 ops/s</strong>、内30%が複数キー副索引読取）。NewSQL は同一マシン上に分散層が同居するため単一機スループットは 1.6k〜3.1k ops/s に留まりますが、複数サーバーへ水平追加することで線形スケールできるのが本質です。`
+        : `<strong>Mixed R/W（書込30%混在）の決定的な差：</strong> ディスク同期を伴わない Redis が <strong>19,145 ops/s</strong> で圧勝。厳密永続化エンジン内では PostgreSQL がグループコミットにより <strong>8,314 ops/s</strong> と最速で、MongoDB（<code>j:true</code>: 5,262 ops/s）・MySQL（2PC: 2,913 ops/s）・TiDB（2,090 ops/s）・CockroachDB 1N（1,752 ops/s）・3N Raft（858 ops/s）と続きます。`;
+  }
+
+  function renderPolyAnalytics() {
+    const engines = filteredPolyEngines();
+    const mode = state.polyAnaMode;
+    const subMap = {
+      q2_join_group: "3テーブルJOIN＋GROUP BY＋ORDER BY (50万注文 × 5万顧客 × 5千商品・p50 ms・対数軸表示)",
+      q5_parallel_heavy_agg: "50万行 全表スキャン多軸集計 (region × status・p50 ms・キャッシュ無効化公平比較)",
+      q1_count_star: "50万行 全件 COUNT(*) / count_documents({}) (p50 ms)",
+      json_kv_indexed: "JSON / BSON 複合キー索引検索 (channel='ios' & coupon='VIP20'・15,366件一致・p50 ms)",
+    };
+    $("#poly-ana-sub").textContent = subMap[mode];
+
+    const rows = engines.map((m) => {
+      const e = state.poly.engines[m.id];
+      if (mode === "json_kv_indexed") {
+        const j = e.json_nested;
+        if (!j || !j.supported || !j.json_kv_indexed) {
+          return { name: m.short, color: m.color, value: null, naText: m.id === "redis" ? "対象外 (標準KVS)" : "1ノード版と同等" };
+        }
+        let sub = `索引なし ${fmtMs(j.json_kv_unindexed.p50_ms)} → 索引構築 ${fmtMs(j.json_index_build_ms)}`;
+        if (m.id === "mongodb") sub = `ネイティブBSON複合索引 (${sub})`;
+        return { name: m.short, color: m.color, value: j.json_kv_indexed.p50_ms, text: fmtMs(j.json_kv_indexed.p50_ms), sub };
+      }
+
+      const a = e.analytics;
+      if (!a || !a.supported || !a[mode]) {
+        return {
+          name: m.short,
+          color: m.color,
+          value: null,
+          naText: m.id === "redis" ? "対象外 (SQL非対応)" : "1ノード版で計測",
+        };
+      }
+      const stat = a[mode];
+      let sub = "";
+      if (m.id === "tidb" && stat.copr_cache_p50_ms !== undefined) {
+        sub = `Coprocessor Cache無効化実測（既定キャッシュ有効時: ${fmtMs(stat.copr_cache_p50_ms)}）`;
+      } else if (m.id === "mongodb" && mode === "q2_join_group") {
+        sub = `Aggregation Pipeline ($lookup × 2) — 正規化JOINはRDBMS比 158倍遅延`;
+      } else if (m.id === "postgresql" && mode === "q2_join_group") {
+        sub = "Parallel Hash Join (Workers Launched: 2)";
+      } else if (m.id === "cockroachdb_1n" && mode === "q2_join_group") {
+        sub = "ベクトル実行エンジン (MySQL比 3.0x高速)";
+      }
+      return { name: m.short, color: m.color, value: stat.p50_ms, text: fmtMs(stat.p50_ms), sub };
+    });
+
+    const insightMap = {
+      q2_join_group: `<strong>RDBMS vs ドキュメント型NoSQL vs NewSQL の最も象徴的な結果：</strong> 正規化された3テーブル結合では PostgreSQL が <strong>158.5 ms</strong> で最速。さらに NewSQL の CockroachDB（<strong>763 ms</strong>）と TiDB（<strong>1,009 ms</strong>）もベクトル並列実行により単一スレッドの MySQL（<strong>2,277 ms</strong>）を2〜3倍上回りました。一方ドキュメント型の MongoDB（<code>$lookup</code>）は <strong>25.0 秒（PostgreSQL比 158倍）</strong> を要し、NoSQLでは参照先データを埋め込む非正規化設計が必須であることが数値で証明されました。`,
+      q5_parallel_heavy_agg: `<strong>全表スキャン集計の実力：</strong> PostgreSQL の Parallel Seq Scan（<strong>107.5 ms</strong>）が首位。MongoDB の単一コレクション <code>$group</code>（<strong>494.8 ms</strong>）、CockroachDB（<strong>555.5 ms</strong>）、TiDB キャッシュ無効化時（<strong>597.8 ms</strong>）はいずれも MySQL 8.0（<strong>975.2 ms</strong>）より高速でした。なお TiDB は既定の Coprocessor Result Cache 有効時に反復集計を <strong>2.9 ms</strong> で返却します。`,
+      q1_count_star: `<strong>全件カウントの内部実装差：</strong> PostgreSQL は Parallel Index-Only Scan で <strong>30.8 ms</strong>、MySQL は最小副索引スキャンで <strong>96.0 ms</strong>。MongoDB・CockroachDB・TiDB は MVCC/分散レンジを走査するため <strong>204〜310 ms</strong> となります。`,
+      json_kv_indexed: `<strong>半構造化データの主戦場：</strong> ネイティブBSONドキュメントを直接B-Tree索引化できる MongoDB が <strong>5.69 ms</strong> で全エンジン中最速。TiDB の生成列索引（<strong>16.8 ms</strong>）、PostgreSQL の単一汎用 <code>GIN</code>（<strong>31.9 ms</strong>）、MySQL 生成列索引（<strong>49.2 ms</strong>）と続きます。`,
+    };
+
+    $("#poly-analytics-panel").innerHTML = `
+      ${renderPolyBarList(rows, { logScale: mode === "q2_join_group" })}
+      <div class="callout">${insightMap[mode]}</div>
+    `;
+  }
+
+  const PARADIGM_ROWS = [
+    ["代表エンジン（実測）", "PostgreSQL 16 / MySQL 8.0", "Redis 7.0", "MongoDB 8.0 (WiredTiger)", "CockroachDB v25 / TiDB v8.5"],
+    ["データモデル", "正規化テーブル（厳格スキーマ）＋JSON対応", "Key-Value / Hash / Set / SortedSet", "柔軟スキーマ BSON ドキュメント（ネスト・配列）", "標準SQLテーブル＋分散KVストレージ（LSM-Tree）"],
+    ["起動時メモリ (実測)", "22〜52 MB (PG) / 382〜460 MB (MySQL)", "5.7 MB（ただし全データ量に比例してRAM増）", "162 MB（WiredTiger圧縮で効率的）", "461 MB (CRDB 1N) / 1.05 GB (3N) / 2.64 GB (TiDB)"],
+    ["1接続あたりメモリ", "+1.30 MB (PG) / +0.39 MB (MySQL)", "+0.009 MB（epoll単一スレッド・超高密度）", "+0.27 MB（スレッド型）", "< 0.06 MB（Goゴルーチン多重化）"],
+    ["単発応答・書込遅延", "読0.2ms / 厳密書込 3.1〜14.3ms", "読0.16ms / RAM書込 0.16ms（AOF厳密時 7.3ms）", "読0.87ms / 既定書込 0.52ms（j:true 4.1ms）", "読1.0ms / 単ノード書込 6.5〜7.0ms（3N Raft 22.1ms）"],
+    ["複数表JOIN・複雑分析", "◎ PG最強（Parallel Hash Join 159ms）", "✕ 非対応（アプリ側結合が必要）", "△ $lookup は極めて低速（25秒・非正規化必須）", "○ ベクトル並列実行でMySQL単体より高速（0.76〜1.0s）"],
+    ["水平スケール＆高可用性", "△ 垂直拡張＋読取レプリカ（書込分割は手動）", "○ Redis Clusterによるシャーディング", "○ シャーディング＆レプリカセット内蔵", "◎ 自動シャーディング＋Raft強整合フェイルオーバー"],
+    ["最適なユースケース", "大半の基幹・Web業務アプリ・分析併用", "キャッシュ・セッション・レート制限・ランキング", "商品カタログ・CMS・IoT/イベントログ・高速プロトタイプ", "グローバル金融・決済・無停止TB級オンライン業務"],
+  ];
+
+  function renderPolyParadigmTable() {
+    $("#poly-paradigm-table").innerHTML = `
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th style="width:16%;">比較軸</th>
+            <th style="width:21%; color:var(--pg);">RDBMS (PG / MySQL)</th>
+            <th style="width:21%; color:var(--rd);">NoSQL KVS (Redis)</th>
+            <th style="width:21%; color:var(--mg);">NoSQL Document (Mongo)</th>
+            <th style="width:21%; color:var(--cr1);">NewSQL (CRDB / TiDB)</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${PARADIGM_ROWS.map(
+            (r) => `<tr><td><strong>${esc(r[0])}</strong></td><td>${esc(r[1])}</td><td>${esc(r[2])}</td><td>${esc(r[3])}</td><td>${esc(r[4])}</td></tr>`
+          ).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  /* ---------- Section 09: Architecture Matrix, 6-DB Selector & Config ---------- */
+
   const PRIORITIES = [
-    { id: "small_ram", label: "少メモリVPS・小規模コンテナ", pg: 3, my: 0, note: "起動直後の実メモリ（PSS）で PostgreSQL が圧倒的に軽量です。" },
-    { id: "many_conns", label: "プーラーなしで数百〜千接続を直接捌く", pg: 0, my: 3, note: "スレッド型の MySQL は多接続時のメモリ増加と接続コストが小さく安定します（PGならPgBouncer必須）。" },
-    { id: "analytics", label: "複雑な集計・JOIN・Window関数・BI", pg: 4, my: 0, note: "Parallel Query・高度なオプティマイザにより PostgreSQL が分析系クエリで大きく優位です。" },
-    { id: "json_search", label: "JSON半構造化データ・柔軟な部分一致検索", pg: 4, my: 0, note: "JSONB+GIN および pg_trgm によりスキーマ変更なしで柔軟に検索を高速化できます。" },
-    { id: "pk_oltp", label: "主キー中心の単純OLTP・Web定番スタック", pg: 1, my: 3, note: "InnoDB クラスタード主キーの恩恵が大きく、MySQL のエコシステムと運用知見が活きます。" },
-    { id: "hot_idx_update", label: "索引列への高頻度UPDATE（VACUUM運用回避）", pg: 0, my: 3, note: "Undoログ型MVCCの MySQL はテーブル肥大化とVACUUMチューニングの負担を抑えられます。" },
-    { id: "uuid_pk", label: "ランダムUUID主キーでの大量INSERT", pg: 3, my: 0, note: "PostgreSQL はHeap追記＋16BネイティブUUID型でページ分割ペナルティが軽微です（MySQLならUUIDv7推奨）。" },
-    { id: "strict_sql", label: "厳密なSQL標準・地理情報(PostGIS)・ベクトル検索", pg: 4, my: 0, note: "型厳密性・制約・拡張エコシステム（PostGIS / pgvector 等）で PostgreSQL が抜きん出ています。" },
+    { id: "small_ram", label: "少メモリVPS・小規模コンテナ", scores: { postgresql: 4, redis: 2, mongodb: 1 }, note: "起動直後の実メモリは Redis (5.7MB)・PostgreSQL (22.5MB) が圧倒的に軽量。NewSQL は最低でも 1〜3 GB 以上の常駐RAMを前提とします。" },
+    { id: "many_conns", label: "プーラーなしで数百〜千接続を直接捌く", scores: { mysql: 3, redis: 4, cockroachdb: 3, tidb: 3, mongodb: 2 }, note: "epoll型の Redis (+9KB) や Goゴルーチン型の NewSQL (+40〜60KB)、スレッド型の MySQL/MongoDB (+0.27〜0.39MB) が多接続に強く、PGは PgBouncer が定石です。" },
+    { id: "analytics", label: "複雑な集計・3表JOIN・Window関数・BI", scores: { postgresql: 5, tidb: 3, cockroachdb: 3 }, note: "PostgreSQL の Parallel Hash Join (159ms) が圧倒的。TiDB (652ms Window)・CockroachDB (763ms JOIN) も単一スレッドの MySQL (2,277ms) や MongoDB $lookup (25秒) を大きく上回ります。" },
+    { id: "json_search", label: "JSON/BSON半構造化データ・柔軟な検索", scores: { mongodb: 4, postgresql: 4, tidb: 2 }, note: "ネイティブBSON複合索引の MongoDB (5.69ms) と、単一GIN索引＋pg_trgm任意LIKE検索を持つ PostgreSQL が双璧です。" },
+    { id: "subms_cache", label: "サブミリ秒応答・キャッシュ・セッション・ランキング", scores: { redis: 5 }, note: "全データRAM常駐の Redis は 0.15ms 応答・Mixed R/W 19,145 ops/s を叩き出します（ただし永続データの唯一の正本ではなくRDBMS併用が王道）。" },
+    { id: "pk_oltp", label: "主キー中心の単純OLTP・Web定番スタック", scores: { mysql: 4, postgresql: 3 }, note: "単一ノードの RDBMS は 0.2ms 級の低遅延と 15,000〜16,400 QPS の高効率を誇り、大半のWebサービスで最適解になります。" },
+    { id: "hot_idx_update", label: "索引列への高頻度UPDATE（VACUUM運用回避）", scores: { mysql: 4, mongodb: 2, tidb: 2 }, note: "InnoDB の Undoログ型MVCC は6万回集中更新後も容量1.04倍と安定し、PostgreSQL のような VACUUM 設計負担がありません。" },
+    { id: "geo_scale_sql", label: "水平スケール・Raft強整合・自動フェイルオーバー", scores: { cockroachdb: 5, tidb: 5 }, note: "単一ノードRDBMSの書込限界やAZ障害を超える大規模・無停止要件では、Raft合意＋自動シャーディングを備える CockroachDB（PG互換）や TiDB（MySQL互換）が有力です。" },
+    { id: "strict_sql", label: "厳密なSQL標準・地理情報(PostGIS)・ベクトル検索", scores: { postgresql: 5, cockroachdb: 2 }, note: "型厳密性・制約・拡張エコシステム（PostGIS / pgvector / pg_trgm）では PostgreSQL が抜きん出ています。" },
+  ];
+
+  const SELECTOR_ENGINES = [
+    { key: "postgresql", name: "PostgreSQL 16", group: "RDBMS", color: "var(--pg)" },
+    { key: "mysql", name: "MySQL 8.0", group: "RDBMS", color: "var(--my)" },
+    { key: "redis", name: "Redis 7.0", group: "NoSQL (KVS)", color: "var(--rd)" },
+    { key: "mongodb", name: "MongoDB 8.0", group: "NoSQL (Doc)", color: "var(--mg)" },
+    { key: "cockroachdb", name: "CockroachDB v25", group: "NewSQL (PG互換)", color: "var(--cr1)" },
+    { key: "tidb", name: "TiDB v8.5", group: "NewSQL (MySQL互換)", color: "var(--ti)" },
   ];
 
   function renderArchitectureSection() {
@@ -1258,43 +1707,44 @@
 
     const chosen = PRIORITIES.filter((p) => state.selectedPriorities.has(p.id));
     if (!chosen.length) {
-      $("#selector-output").innerHTML = `<p style="margin:0; color:var(--text-secondary);">上の要件チップを1つ以上選択すると、実測データに基づく推奨構成を表示します。</p>`;
+      $("#selector-output").innerHTML = `<p style="margin:0; color:var(--text-secondary);">上の要件チップを1つ以上選択すると、全6大DBの実測データに基づく推奨構成を表示します。</p>`;
       return;
     }
 
-    let pgScore = 0;
-    let myScore = 0;
+    const totals = {};
+    SELECTOR_ENGINES.forEach((e) => { totals[e.key] = 0; });
     chosen.forEach((c) => {
-      pgScore += c.pg;
-      myScore += c.my;
+      Object.entries(c.scores).forEach(([k, v]) => { totals[k] = (totals[k] || 0) + v; });
     });
-    const total = Math.max(pgScore + myScore, 1);
-    const pgPct = Math.round((pgScore / total) * 100);
-    const myPct = 100 - pgPct;
 
-    let headline = "両エンジンとも有力（運用経験・既存基盤で選択）";
-    let badge = `<span class="badge neutral">バランス型</span>`;
-    if (pgPct >= 62) {
-      headline = "PostgreSQL 16 が有力候補";
-      badge = `<span class="badge pg">PostgreSQL 推奨 (${pgPct}%)</span>`;
-    } else if (myPct >= 62) {
-      headline = "MySQL 8.0 (InnoDB) が有力候補";
-      badge = `<span class="badge my">MySQL 推奨 (${myPct}%)</span>`;
-    }
+    const ranked = SELECTOR_ENGINES.map((e) => ({ ...e, score: totals[e.key] || 0 })).sort((a, b) => b.score - a.score);
+    const maxScore = Math.max(ranked[0].score, 1);
+    const top1 = ranked[0];
+    const top2 = ranked[1];
+
+    const headline =
+      top2 && top2.score >= top1.score * 0.85 && top2.score > 0
+        ? `最有力: ${top1.name}（次点・併用候補: ${top2.name}）`
+        : `最有力候補: ${top1.name}（${top1.group}）`;
+
+    const barsHtml = ranked
+      .map((r) => {
+        const pct = r.score > 0 ? Math.max(4, (r.score / maxScore) * 100) : 0;
+        return `
+          <div class="poly-bar-row" style="grid-template-columns: 165px 1fr 64px;">
+            <div class="poly-eng-meta"><span class="poly-dot" style="background:${r.color};"></span><span>${esc(r.name)}</span></div>
+            <div class="poly-rail"><div class="poly-fill" style="width:${pct.toFixed(0)}%; background:${r.color};"></div></div>
+            <div class="poly-val">${r.score} pt</div>
+          </div>`;
+      })
+      .join("");
 
     $("#selector-output").innerHTML = `
-      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:14px;">
         <strong style="font-size:16px;">${esc(headline)}</strong>
-        ${badge}
+        <span class="badge neutral">${chosen.length}要件から算出</span>
       </div>
-      <div class="rec-scorebar" aria-label="適性スコアバー">
-        <div class="rec-pg" style="width:${pgPct}%"></div>
-        <div class="rec-my" style="width:${myPct}%"></div>
-      </div>
-      <div style="display:flex; justify-content:space-between; font-family:var(--font-mono); font-size:12px; color:var(--text-muted); margin-bottom:12px;">
-        <span>PostgreSQL 適性: ${pgPct}%</span>
-        <span>MySQL 適性: ${myPct}%</span>
-      </div>
+      <div class="poly-bar-list" style="margin-bottom:14px;">${barsHtml}</div>
       <ul class="arch-list" style="margin:0;">
         ${chosen.map((c) => `<li><strong>${esc(c.label)}：</strong>${esc(c.note)}</li>`).join("")}
       </ul>
@@ -1315,10 +1765,10 @@
     $("#env-config-panel").innerHTML = `
       <div class="callout" style="margin-top:0; margin-bottom:16px;">
         <strong>検証の公平性ルールと実測上の注意点：</strong>
-        (1) 計測時は片方のDBサーバーのみ起動し、CPU・メモリ・OSページキャッシュ競合を完全に排除。
-        (2) ネットワーク条件を統一するため、ローカルループバック TCP <code>127.0.0.1</code> 上で両エンジンとも TLS を無効化（PG <code>ssl=off</code> / MySQL <code>tls_version=""</code>）。なお MySQL 8.0 標準のローカルTLSを有効にしたままだと新規接続遅延が約 41.8ms へ増加することを確認済み。
-        (3) 両エンジンともネイティブCクライアント（<code>psycopg2 ${esc(env.psycopg2_version)} / libpq</code> と <code>MySQLdb ${esc(env.mysqldb_version || env.pymysql_version)} / libmysqlclient</code>）および Python GIL の影響を受けないマルチプロセスワーカーで同時実行を計測。
-        (4) 同一シード（<code>seed=${env.dataset.seed}</code>）のCSVを投入し、全5種の分析SQL・JSON・テキスト検索で一致件数の完全一致を自動検証。
+        (1) 全6エンジン（7構成）とも計測時は1エンジンのみ単独稼働させ、CPU・RAM・OSページキャッシュ競合を完全に排除。
+        (2) ネットワーク条件を統一するため、ローカルループバック TCP <code>127.0.0.1</code> 上で平文通信に統一（PG <code>ssl=off</code> / MySQL <code>tls_version=""</code> / CRDB <code>--insecure</code>）。MySQL 8.0 標準ローカルTLSを有効にしたままだと新規接続遅延が約 41.8ms へ増加することを確認済み。
+        (3) 全エンジンとも C拡張ドライバ（<code>psycopg2</code> / <code>MySQLdb</code> / <code>hiredis</code> / <code>pymongo _cbson</code>）とマルチプロセスワーカーで Python GIL を完全排除。
+        (4) TiDB の分析SQL・JSON比較は既定の Coprocessor Result Cache を無効化した純粋実行時間で比較（キャッシュ有効時の数値も併記）。
       </div>
       <div class="grid-2">
         <div class="table-wrap">
@@ -1344,42 +1794,57 @@
     renderStorageAndMvcc();
     renderAnalyticsSection();
     renderJsonTextSection();
+    renderPolyglotSection();
     renderArchitectureSection();
   }
 
+  function wireSegmented(selector, attr, onSelect) {
+    $$(selector + " button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const val = btn.getAttribute(attr);
+        $$(selector + " button").forEach((b) => b.classList.toggle("active", b === btn));
+        onSelect(val);
+      });
+    });
+  }
+
   function wireControls() {
-    $$("#profile-switcher button").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const p = btn.getAttribute("data-profile");
-        if (!state.data?.runs?.[p]) return;
-        state.profile = p;
-        $$("#profile-switcher button").forEach((b) => b.classList.toggle("active", b === btn));
-        renderAll();
-      });
+    wireSegmented("#profile-switcher", "data-profile", (p) => {
+      if (!state.data?.runs?.[p]) return;
+      state.profile = p;
+      renderAll();
     });
-
-    $$("#oltp-metric-switcher button").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.oltpMetric = btn.getAttribute("data-metric");
-        $$("#oltp-metric-switcher button").forEach((b) => b.classList.toggle("active", b === btn));
-        renderOltpSection();
-      });
+    wireSegmented("#oltp-metric-switcher", "data-metric", (m) => {
+      state.oltpMetric = m;
+      renderOltpSection();
     });
-
-    $$("#conn-mode-switcher button").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.connMode = btn.getAttribute("data-mode");
-        $$("#conn-mode-switcher button").forEach((b) => b.classList.toggle("active", b === btn));
-        renderConnScalingChart();
-      });
+    wireSegmented("#conn-mode-switcher", "data-mode", (m) => {
+      state.connMode = m;
+      renderConnScalingChart();
     });
-
-    $$("#conc-mode-switcher button").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.concMode = btn.getAttribute("data-mode");
-        $$("#conc-mode-switcher button").forEach((b) => b.classList.toggle("active", b === btn));
-        renderConcurrencySection();
-      });
+    wireSegmented("#conc-mode-switcher", "data-mode", (m) => {
+      state.concMode = m;
+      renderConcurrencySection();
+    });
+    wireSegmented("#poly-cat-filter", "data-cat", (c) => {
+      state.polyCat = c;
+      renderPolyglotSection();
+    });
+    wireSegmented("#poly-mem-switcher", "data-mode", (m) => {
+      state.polyMemMode = m;
+      renderPolyMemory();
+    });
+    wireSegmented("#poly-oltp-switcher", "data-mode", (m) => {
+      state.polyOltpMode = m;
+      renderPolyOltp();
+    });
+    wireSegmented("#poly-conc-switcher", "data-mode", (m) => {
+      state.polyConcMode = m;
+      renderPolyConcurrency();
+    });
+    wireSegmented("#poly-ana-switcher", "data-mode", (m) => {
+      state.polyAnaMode = m;
+      renderPolyAnalytics();
     });
 
     $("#sim-buffer").addEventListener("input", updateMemorySimulator);
@@ -1397,15 +1862,16 @@
     wireControls();
 
     try {
-      const [resBench, resPlans] = await Promise.all([
+      const [resBench, resPlans, resPoly] = await Promise.all([
         fetch("results/benchmark_results.json"),
         fetch("results/explain_plans.json"),
+        fetch("results/polyglot_results.json"),
       ]);
       if (!resBench.ok) throw new Error(`HTTP ${resBench.status} loading benchmark_results.json`);
       state.data = await resBench.json();
       state.plans = resPlans.ok ? await resPlans.json() : {};
+      state.poly = resPoly.ok ? await resPoly.json() : null;
 
-      // Prefer default if present, otherwise first available profile
       if (!state.data.runs[state.profile]) {
         state.profile = Object.keys(state.data.runs)[0];
       }

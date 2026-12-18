@@ -1,54 +1,44 @@
-# PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較レポート
+# RDBMS・NoSQL・NewSQL 6大データベース実測徹底比較レポート
 
-PostgreSQL 16.16 と MySQL 8.0.46（InnoDB）を同一の Ubuntu 24.04 Linux 環境へ実際にインストールし、**応答時間分布（p50 / p95 / p99）・実物理メモリ消費量（PSS / USS / Sum-RSS）・接続数スケーリング・同時実行・バルクロード・UUID主キー・MVCCディスク肥大化・複雑分析SQL（実測 `EXPLAIN ANALYZE`）・JSON/テキスト検索・ACID永続性モード**を同一データセット・同一条件で実測比較した再現可能なベンチマーク＆GitHub Pagesレポートです。
+**PostgreSQL 16.16・MySQL 8.0.46（RDBMS）**、**Redis 7.0.15・MongoDB 8.0.6（NoSQL）**、**CockroachDB v25.1.0［1ノード＆3ノードローカルRaft］・TiDB v8.5.0［PD＋TiKV＋TiDB］（NewSQL）**の6大エンジンを同一の Ubuntu 24.04 Linux 環境（4 vCPU / 15.1 GiB RAM）へ実際にインストールし、同一の55.5万行データセットで**応答時間分布（p50/p95/p99）・実物理メモリ（PSS/USS/Sum-RSS）・接続拡張・同時実行・MVCC肥大化・UUID主キー・複雑分析SQL（`EXPLAIN ANALYZE`）・JSON/BSON・ACID永続性＆Raft合意コスト**を完全実測した再現可能なベンチマーク＆GitHub Pagesレポートです。
 
 - **公開レポート（GitHub Pages）**: https://pg-darksan.github.io/postgres-vs-mysql-benchmark/
 
 ---
 
-## 計測環境・公平性条件
+## 計測環境・公平性ルール
 
 | 項目 | 内容 |
 |---|---|
-| OS / Kernel | Ubuntu 24.04.5 LTS (x86_64, Linux 6.18.65) |
-| ハードウェア | Intel Xeon @ 2.30GHz (4 vCPU) / 15.1 GiB RAM |
-| PostgreSQL | `16.16 (Ubuntu 16.16-0ubuntu0.24.04.1)` + `pg_trgm` |
-| MySQL | `8.0.46-0ubuntu0.24.04.6` (InnoDB / `utf8mb4_0900_ai_ci`) |
-| クライアントドライバ | C拡張ライブラリ対称比較: `psycopg2` (`libpq`) vs `MySQLdb` (`libmysqlclient`) |
-| ネットワーク条件 | TCP `127.0.0.1`・両エンジン Plain TCP 統一（PG `ssl=off` / MySQL `tls_version=""`） |
-| 稼働分離 | 常に片方のDBサーバーのみを起動し CPU / RAM / OS ページキャッシュ競合を排除 |
-| データセット | 決定論シード `20261218`（`users` 5万行・`products` 5千行・`orders` 50万行・`bench_mvcc` 5万行・`bench_uuids` 5万行） |
-| メモリ計測方式 | Linux `/proc/<pid>/smaps_rollup` から全サーバープロセスツリーの **PSS（実物理RAM）**・USS・Sum-RSS・プロセス/スレッド数を集計 |
+| OS / Hardware | Ubuntu 24.04.5 LTS (Linux 6.18.65, x86_64) / Intel Xeon 4 vCPU / 15.1 GiB RAM |
+| RDBMS | PostgreSQL `16.16` (`pg_trgm`付) / MySQL `8.0.46` (InnoDB) — 初期設定 & 1GB Tuned |
+| NoSQL | Redis `7.0.15` (RAM既定 + AOF always) / MongoDB `8.0.6` (WiredTiger 1GB) |
+| NewSQL | CockroachDB `v25.1.0` (1-Node 1GB & 3-Node Local Raft Quorum) / TiDB `v8.5.0` (PD + TiKV 1GB + TiDB) |
+| クライアント・並行実行 | C拡張クライアント統一（`psycopg2` / `MySQLdb` / `hiredis` / `pymongo _cbson`）＋マルチプロセス（GIL排除） |
+| ネットワーク・単独稼働 | 全構成を1つずつ単独起動。ローカル TCP `127.0.0.1` 平文統一（PG `ssl=off` / MySQL `tls_version=""` / CRDB `--insecure`） |
+| メモリ計測方式 | Linux `/proc/<pid>/smaps_rollup` から全サーバープロセスツリーの **PSS（実物理RAM）** を集計 |
+| キャッシュ公平化 | TiDB の分析SQL・JSON比較は既定の Coprocessor Result Cache を無効化した純粋実行時間で比較（有効時の値も併記） |
 
 ---
 
-## 主な実測ハイライト
+## 6大データベース（7構成）横断実測サマリー（1GBキャッシュ基準）
 
-### 1. メモリ消費量と接続スケーリング（プロセス型 vs スレッド型）
+| データベース構成 | 分類 | 起動時PSS | 50万行後PSS | 1接続増分 | PK参照 p50 | ACID書込 p50 | 最高 Read / Mix (ops/s) | 3表JOIN Q2 | 全表集計 Q5 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **PostgreSQL 16.16** | RDBMS | 51.8 MB *(Def 22.5)* | 55.4 MB | +1.30 MB | 0.190 ms | **3.05 ms** | **16,424** / 8,314 | **158.5 ms** | **107.5 ms** |
+| **MySQL 8.0.46** | RDBMS | 460.0 MB *(Def 382)* | 483.3 MB | +0.39 MB | 0.222 ms | 14.34 ms *(nb 6.91)* | 15,113 / 2,913 | 2,277.0 ms | 975.2 ms |
+| **Redis 7.0.15** | NoSQL (KVS) | **5.7 MB** | 131.8 MB | **+0.009 MB** | **0.162 ms** | 7.30 ms *(RAM 0.16)* | 12,233 / **19,145** | N/A | N/A |
+| **MongoDB 8.0.6** | NoSQL (Doc) | 162.4 MB | 162.5 MB | +0.27 MB | 0.869 ms | 4.07 ms *(j:false 0.52)* | 6,932 / 5,262 | 25,024.1 ms | 494.8 ms |
+| **CockroachDB 1N** | NewSQL (PG) | 460.9 MB | 1,092.7 MB | +0.057 MB | 0.989 ms | 6.47 ms | 3,128 / 1,752 | 763.2 ms | 555.5 ms |
+| **CockroachDB 3N Raft** | NewSQL (Raft) | 1,048.9 MB | 1,539.2 MB | +0.038 MB | 0.980 ms | 22.10 ms *(3x Raft)* | 1,578 / 858 | (1N実施) | (1N実施) |
+| **TiDB v8.5 Stack** | NewSQL (My) | 2,641.7 MB | 4,622.3 MB | < 0.05 MB | 1.082 ms | 6.95 ms | 2,395 / 2,090 | 1,008.6 ms *(cache 176)* | 597.8 ms *(cache 2.9)* |
 
-| 指標 | PostgreSQL 16 (Default / Tuned 1GB) | MySQL 8.0 (Default / Tuned 1GB) | 違いの本質 |
-|---|---:|---:|---|
-| 起動直後 実メモリ (PSS) | **22.5 MB** / **51.8 MB** | 382.3 MB / 460.0 MB | PGは起動直後が最大 **17倍軽量** |
-| 接続確立時間 (`connect→SELECT 1→close` p50) | 4.30 ms / 4.58 ms | **0.76 ms** / **0.85 ms** | スレッド生成のMySQLが **約5.5倍高速** |
-| 1接続あたり実メモリ増分 (Warm PSS) | +1.29 MB / +1.30 MB | **+0.56 MB** / **+0.39 MB** | 多接続時の勾配はMySQLが **2.3〜3.4倍省メモリ** |
-| 150接続時 実メモリ PSS (Tuned) | **254.3 MB** (Sum-RSS: 2,654 MB) | 552.2 MB (Sum-RSS: 555 MB) | PGの単純Sum-RSSは共有メモリを **10.4倍過大評価** |
-| 全接続クローズ後の残留メモリ (Tuned) | **55.4 MB**（即座に約199MB返却） | 549.1 MB（バッファ常駐） | プロセス終了で即返却するPG vs 常駐するMySQL |
+### 実測から浮かび上がった決定的な違い
 
-### 2. 応答時間・同時実行・分析SQL・ストレージ実測（Default / Tuned 1GB）
-
-| ワークロード | PostgreSQL 16 | MySQL 8.0 | 特徴・要因 |
-|---|---:|---:|---|
-| 主キー点参照 p50 (Default / Tuned) | 0.213 ms / **0.190 ms** | 0.213 ms / 0.222 ms | 僅差（Default p95はMySQL優位） |
-| 主キー範囲200行スキャン p50 (Default) | 0.686 ms | **0.583 ms** | InnoDBクラスタードPKのリーフ連続走査 |
-| セカンダリ索引参照 p50 (Tuned) | **0.223 ms** | 0.385 ms | PGのHeap直アクセス vs InnoDBのPK再探索 |
-| 並列 Read-Only OLTP 16c (Tuned) | 13,695 ops/s (p99 2.91ms) | **14,045 ops/s** (p99 2.20ms) | 高並列読取はMySQLが堅調＆メモリ消費フラット |
-| 単発 ACID INSERT 500回 (Tuned標準) | **286.0 TPS** (p50 3.38ms) | 70.0 TPS (p50 13.75ms) | 単一WAL fsync vs Redo＋Binlog 2PC同期（`skip-log-bin`で135.3 TPS） |
-| 50万行バルクロード (Tuned) | **3.59 s** (139k rows/s) | 12.62 s (40k rows/s) | `COPY` vs `LOAD DATA LOCAL INFILE` |
-| MVCC 6万回集中UPDATE後の容量倍率 | 1.44x (14.6 → 21.1 MB) | **1.04x** (15.0 → 15.6 MB) | 追記型MVCC（`VACUUM FULL`で14.5MB回収）vs Undoログ |
-| 3テーブルJOIN＋集計 Q2 (Default / Tuned) | **146.5 ms** / **158.5 ms** | 1,789 ms / 2,277 ms | PGの `Parallel Hash Join` vs MySQLの単一スレッドNested Loop |
-| 全表スキャン重集計 Q5 (Default / Tuned) | **99.7 ms** / **107.5 ms** | 932.8 ms / 975.2 ms | PG `Parallel Seq Scan`（約9倍高速） |
-| JSON配列包含検索 索引あり (Tuned) | **13.6 ms** (単一GIN 0.65s構築) | 291.3 ms (生成列＋MVI 9.2s構築) | `JSONB + GIN` の設計柔軟性と構築速度 |
-| 50万行テキスト検索 索引あり (Tuned) | 15.7 ms (`LIKE '%...%'` `pg_trgm`) | **0.57 ms** (`MATCH AGAINST` `FULLTEXT`) | 単語検索はMySQL FULLTEXT超高速、任意中間一致はPGのみ索引化 |
+1. **起動メモリの464倍差とデータ常駐コスト**：Redis は起動直後 `5.7 MB` と極小だが50万行を全件RAMへ載せると `131.8 MB` へ比例増加。NewSQL は分散合意・LSM・分離プロセス群を常駐させるため CockroachDB 3N で `1.05 GB`、TiDB スタック（PD `130 MB` + TiKV `2,312 MB` + TiDB `200 MB`）では起動直後だけで `2.64 GB` を消費します。
+2. **接続モデルの3類型**：OSプロセス型の PostgreSQL（`+1.30 MB/接続`）に対し、スレッド型の MySQL/MongoDB（`+0.27〜0.39 MB`）、epoll/Goゴルーチン型の Redis・CockroachDB・TiDB（`+0.009〜0.057 MB`）と1接続あたりメモリ単価が大きく異なります。
+3. **永続性と分散合意（Raft）の遅延コスト**：RAM書込の Redis（`0.16ms`）も `AOF always` で `7.30ms`（46倍）、MongoDB も既定 `j:false`（`0.52ms`）から厳密 `j:true`（`4.07ms`・7.9倍）へ増加。NewSQL の CockroachDB は 1ノード（`6.47ms`）→ 3ノードRaft過半数合意（`22.10ms`・3.4倍）と分散ACIDのコストが明確に可視化されました。
+4. **3テーブルJOIN（RDBMS vs Document `$lookup` vs NewSQL）**：PostgreSQL の Parallel Hash Join（`158.5ms`）が圧勝。NewSQL の CockroachDB（`763ms`）・TiDB（`1,009ms`）もベクトル並列実行で MySQL 単体（`2,277ms`）を上回る一方、MongoDB の `$lookup` は `25.0秒`（PG比158倍）を要し、ドキュメント型では非正規化（埋め込み）設計が不可欠であることを実証しました。一方、ネイティブBSON複合索引検索は MongoDB が `5.69ms` で最速でした。
 
 ---
 
@@ -56,24 +46,15 @@ PostgreSQL 16.16 と MySQL 8.0.46（InnoDB）を同一の Ubuntu 24.04 Linux 環
 
 ```text
 ├── benchmark/
-│   ├── generate_data.py    # 決定論シードCSVデータ生成器（55.5万行＋MVCC/UUID）
-│   ├── db_manager.py       # PostgreSQL 16 / MySQL 8.0 独立インスタンス管理
-│   ├── mem_monitor.py      # /proc/<pid>/smaps_rollup によるPSS/USS/RSS/CPU計測器
-│   └── run_benchmark.py    # 全8スイート＋永続性比較ベンチマークランナー
+│   ├── generate_data.py       # 決定論シードCSVデータ生成器（55.5万行＋MVCC/UUID）
+│   ├── db_manager.py          # PostgreSQL 16 / MySQL 8.0 独立インスタンス管理
+│   ├── polyglot_managers.py   # Redis 7 / MongoDB 8 / CockroachDB (1N&3N) / TiDB (PD+TiKV+TiDB) 管理
+│   ├── mem_monitor.py         # /proc/<pid>/smaps_rollup によるマルチプロセス・クラスタPSS/CPU計測器
+│   ├── run_benchmark.py       # PG vs MySQL 徹底比較ベンチマーク（Default / Tuned / Durability）
+│   └── run_polyglot.py        # 6大DB横断ベンチマーク（NoSQL & NewSQL）
 ├── results/
-│   ├── benchmark_results.json  # 全実測メトリクス（Default / Tuned / Durability）
-│   └── explain_plans.json      # 両エンジンの実測 EXPLAIN ANALYZE 実行計画
-├── index.html / styles.css / app.js  # 静的GitHub Pagesインタラクティブレポート
-```
-
-### 手元で再現する方法（Ubuntu 24.04）
-
-```bash
-sudo apt-get update
-sudo apt-get install -y postgresql postgresql-contrib mysql-server python3-psycopg2 python3-mysqldb
-
-python3 benchmark/generate_data.py /home/antigravity/db_bench_data/csv
-ulimit -n 4096
-/usr/bin/python3 benchmark/run_benchmark.py --duration 5.0 --profiles default
-/usr/bin/python3 benchmark/run_benchmark.py --duration 5.0 --profiles tuned --durability --merge
+│   ├── benchmark_results.json # PG vs MySQL 詳細実測JSON
+│   ├── explain_plans.json     # PG vs MySQL 実測 EXPLAIN ANALYZE 実行計画
+│   └── polyglot_results.json  # 6大DB（7構成）横断実測JSON
+├── index.html / styles.css / app.js  # GitHub Pages インタラクティブレポート
 ```

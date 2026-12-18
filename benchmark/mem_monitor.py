@@ -146,18 +146,63 @@ def sample_process_tree(root_pid: int) -> Dict[str, float]:
     }
 
 
+def sample_process_trees(root_pids: List[int]) -> Dict[str, float]:
+    """Aggregate memory and process/thread metrics across multiple root PIDs without double-counting PIDs."""
+    all_pids: Set[int] = set()
+    for rpid in root_pids:
+        if rpid:
+            all_pids.update(get_descendant_pids(rpid))
+    totals = {
+        "rss_kb": 0, "pss_kb": 0, "pss_anon_kb": 0, "pss_file_kb": 0,
+        "pss_shmem_kb": 0, "shared_kb": 0, "private_kb": 0, "swap_kb": 0,
+        "processes": 0, "threads": 0,
+    }
+    for pid in all_pids:
+        m = read_pid_metrics(pid)
+        if not m:
+            continue
+        totals["processes"] += 1
+        totals["threads"] += m["threads"]
+        for k in ("rss_kb", "pss_kb", "pss_anon_kb", "pss_file_kb", "pss_shmem_kb", "shared_kb", "private_kb", "swap_kb"):
+            totals[k] += m[k]
+
+    def kb_to_mb(v: int) -> float:
+        return round(v / 1024.0, 2)
+
+    return {
+        "pss_mb": kb_to_mb(totals["pss_kb"]),
+        "rss_sum_mb": kb_to_mb(totals["rss_kb"]),
+        "uss_private_mb": kb_to_mb(totals["private_kb"]),
+        "shared_sum_mb": kb_to_mb(totals["shared_kb"]),
+        "pss_anon_mb": kb_to_mb(totals["pss_anon_kb"]),
+        "pss_shmem_mb": kb_to_mb(totals["pss_shmem_kb"]),
+        "pss_file_mb": kb_to_mb(totals["pss_file_kb"]),
+        "swap_mb": kb_to_mb(totals["swap_kb"]),
+        "processes": totals["processes"],
+        "threads": totals["threads"],
+    }
+
+
 def read_cpu_jiffies(root_pid: int) -> int:
     """Total utime + stime across root_pid and descendants, plus reaped cutime+cstime on root_pid."""
+    return read_cpu_jiffies_multi([root_pid])
+
+
+def read_cpu_jiffies_multi(root_pids: List[int]) -> int:
+    """Total CPU jiffies across multiple root PIDs and all descendants."""
+    root_set = {p for p in root_pids if p}
+    all_pids: Set[int] = set()
+    for rpid in root_set:
+        all_pids.update(get_descendant_pids(rpid))
     total = 0
-    for pid in get_descendant_pids(root_pid):
+    for pid in all_pids:
         try:
             with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
                 data = f.read()
             rparen = data.rfind(")")
             fields = data[rparen + 2:].split()
-            # fields[11]=utime, fields[12]=stime, fields[13]=cutime, fields[14]=cstime
             total += int(fields[11]) + int(fields[12])
-            if pid == root_pid:
+            if pid in root_set:
                 total += int(fields[13]) + int(fields[14])
         except OSError:
             continue
@@ -167,15 +212,15 @@ def read_cpu_jiffies(root_pid: int) -> int:
 class MemorySampler:
     """Background sampler tracking peak and mean PSS/RSS/threads during a workload."""
 
-    def __init__(self, root_pid: int, interval_sec: float = 0.2):
-        self.root_pid = root_pid
+    def __init__(self, root_pid, interval_sec: float = 0.2):
+        self.root_pids = [root_pid] if isinstance(root_pid, int) else list(root_pid)
         self.interval_sec = interval_sec
         self._stop = threading.Event()
         self._thread = None
         self.samples: List[Dict[str, float]] = []
 
     def start(self):
-        self.samples = [sample_process_tree(self.root_pid)]
+        self.samples = [sample_process_trees(self.root_pids)]
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -183,7 +228,7 @@ class MemorySampler:
     def _run(self):
         while not self._stop.wait(self.interval_sec):
             try:
-                self.samples.append(sample_process_tree(self.root_pid))
+                self.samples.append(sample_process_trees(self.root_pids))
             except Exception:
                 pass
 
@@ -192,7 +237,7 @@ class MemorySampler:
         if self._thread:
             self._thread.join(timeout=2.0)
         try:
-            self.samples.append(sample_process_tree(self.root_pid))
+            self.samples.append(sample_process_trees(self.root_pids))
         except Exception:
             pass
         if not self.samples:

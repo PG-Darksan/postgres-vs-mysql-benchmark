@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較レポート</title>
-  <meta name="description" content="PostgreSQL 16とMySQL 8.0を同一Ubuntu Linux環境へ実際にインストールし、応答時間（p50/p95/p99）・実物理メモリ消費量（PSS/USS/Sum-RSS）・接続数スケーリング・同時実行・MVCC肥大化・UUID主キー・分析SQL（EXPLAIN ANALYZE）・JSONB/JSON・ACID永続性を実測データで徹底比較。">
+  <title>RDBMS・NoSQL・NewSQL 6大DB実測徹底比較 — PostgreSQL / MySQL / Redis / MongoDB / CockroachDB / TiDB</title>
+  <meta name="description" content="PostgreSQL 16・MySQL 8.0・Redis 7・MongoDB 8・CockroachDB v25（1ノード＆3ノードRaft）・TiDB v8.5を同一Ubuntu Linux環境へ実際にインストールし、応答時間（p50/p95/p99）・実物理メモリ消費量（PSS）・接続拡張・同時実行・MVCC・分析SQL・JSON/BSON・Raft合意コストを実測データで徹底比較。">
   <link rel="canonical" href="https://pg-darksan.github.io/postgres-vs-mysql-benchmark/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較レポート">
-  <meta property="og:description" content="PostgreSQL 16とMySQL 8.0を実際にインストールして50万行データセットで実測比較。応答時間分布・PSSメモリ消費・接続拡張・MVCC肥大化・EXPLAIN ANALYZE実行計画まで完全可視化。">
+  <meta property="og:title" content="RDBMS・NoSQL・NewSQL 6大DB実測徹底比較 — PostgreSQL / MySQL / Redis / MongoDB / CockroachDB / TiDB">
+  <meta property="og:description" content="PostgreSQL・MySQL・Redis・MongoDB・CockroachDB（1N/3N Raft）・TiDBの6大DBを同一マシン・50万行データで実測比較。応答時間・PSS物理メモリ・同時実行・分散Raftコストまで完全可視化。">
   <meta property="og:url" content="https://pg-darksan.github.io/postgres-vs-mysql-benchmark/">
   <meta property="og:locale" content="ja_JP">
   <meta property="og:image" content="https://pg-darksan.github.io/postgres-vs-mysql-benchmark/ogp.jpg">
@@ -23,8 +23,8 @@
   {
     "@context": "https://schema.org",
     "@type": "TechArticle",
-    "headline": "PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較レポート",
-    "description": "PostgreSQL 16とMySQL 8.0を同一Linuxマシンへ実インストールし、応答時間・PSS物理メモリ・接続スケーリング・MVCC・分析クエリ・JSON検索を同一条件で実測比較した技術レポート",
+    "headline": "RDBMS・NoSQL・NewSQL 6大DB実測徹底比較 — PostgreSQL / MySQL / Redis / MongoDB / CockroachDB / TiDB",
+    "description": "PostgreSQL 16・MySQL 8.0・Redis 7・MongoDB 8・CockroachDB v25・TiDB v8.5を同一Linuxマシンへ実インストールし、応答時間・PSS物理メモリ・接続拡張・同時実行・MVCC・分析クエリ・Raft分散合意を同一条件で実測比較した技術レポート",
     "inLanguage": "ja",
     "url": "https://pg-darksan.github.io/postgres-vs-mysql-benchmark/",
     "author": {
@@ -38,14 +38,14 @@
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <a class="brand" href="#top" aria-label="PostgreSQL vs MySQL Benchmark ホーム">
+      <a class="brand" href="#top" aria-label="6大DB実測ベンチマークレポート ホーム">
         <img src="favicon.svg" alt="" width="26" height="26">
         <span>DB Benchmark Report</span>
-        <span class="brand-sub">PostgreSQL 16 vs MySQL 8.0</span>
+        <span class="brand-sub">RDBMS × NoSQL × NewSQL (6 Engines)</span>
       </a>
 
       <div class="topbar-controls">
-        <div class="segmented" role="group" aria-label="計測プロファイル切り替え" id="profile-switcher">
+        <div class="segmented" role="group" aria-label="PG vs MySQL 計測プロファイル切り替え" id="profile-switcher">
           <button type="button" data-profile="default" class="active">初期設定 (Default)</button>
           <button type="button" data-profile="tuned">同一予算 (Tuned 1GB)</button>
         </div>
@@ -57,25 +57,34 @@
 
   <nav class="subnav" aria-label="セクションナビゲーション">
     <div class="subnav-inner" id="section-nav">
-      <a href="#summary" class="active">01 総合サマリー</a>
+      <a href="#summary" class="active">01 PG vs MySQL総括</a>
       <a href="#oltp">02 応答時間・OLTP</a>
       <a href="#memory">03 メモリ＆接続拡張</a>
       <a href="#concurrency">04 同時実行</a>
-      <a href="#storage-mvcc">05 ストレージ・UUID・MVCC</a>
+      <a href="#storage-mvcc">05 ストレージ・MVCC</a>
       <a href="#analytics">06 分析SQL・EXPLAIN</a>
       <a href="#json-text">07 JSON＆検索</a>
-      <a href="#architecture">08 構造比較＆選定</a>
+      <a href="#polyglot">08 NoSQL・NewSQL横断</a>
+      <a href="#architecture">09 選定＆再現条件</a>
     </div>
   </nav>
 
   <main id="top" class="container">
     <!-- Hero -->
     <section class="hero" aria-labelledby="hero-title">
-      <div class="hero-kicker">EMPIRICAL RDBMS BENCHMARK · REAL INSTALLATION &amp; LINUX /PROC TELEMETRY</div>
-      <h1 id="hero-title">PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較</h1>
+      <div class="hero-kicker">EMPIRICAL POLYGLOT DATABASE BENCHMARK · RDBMS × NoSQL × NewSQL</div>
+      <h1 id="hero-title">PostgreSQL・MySQL × NoSQL・NewSQL 6大DB 実測パフォーマンス＆メモリ徹底比較</h1>
       <p class="hero-lead">
-        「プロセス型 vs スレッド型」「Heap＋VACUUM vs クラスタードB+Tree＋Undoログ」「Parallel Query vs 単一スレッド実行」といった設計思想の違いが、実際の<strong>応答時間（p50 / p95 / p99）</strong>と<strong>実物理メモリ消費量（PSS / USS / Sum-RSS）</strong>にどう現れるのか。Ubuntu 24.04環境へ両エンジンを実際にインストールし、同一の55.5万行データセットを<strong>初期インストール設定</strong>と<strong>同一1GBメモリ予算・厳密ACID設定</strong>の2条件で単独稼働・完全実測しました。
+        RDBMS（<strong>PostgreSQL 16 / MySQL 8.0</strong>）、NoSQL（<strong>Redis 7 / MongoDB 8.0</strong>）、NewSQL（<strong>CockroachDB v25.1［1N＆3N Raft］/ TiDB v8.5</strong>）の6大エンジンを同一 Ubuntu 24.04 環境へ実際にインストールし、同一の55.5万行データセットで<strong>応答時間（p50/p95/p99）</strong>と<strong>実物理メモリ（PSS/USS/Sum-RSS）</strong>を単独稼働・完全実測しました。前半（01〜07）で PostgreSQL と MySQL の内部構造差を深掘りし、<strong>Section 08 で全6大DB（7構成）を横断比較</strong>します。
       </p>
+
+      <div class="hero-jump-bar">
+        <div>
+          <strong>NEW · 6大DB（7構成）横断実測データを収録：</strong>
+          Redis 7（KVS）・MongoDB 8（Document）・CockroachDB 1N / 3N Raft・TiDB（PD+TiKV+TiDB）を PostgreSQL・MySQL と同一条件で比較。
+        </div>
+        <a class="icon-btn" href="#polyglot">08 NoSQL・NewSQL 横断比較へ ↓</a>
+      </div>
 
       <div class="meta-strip" id="hero-meta-strip">
         <span>実測データを読み込み中…</span>
@@ -394,12 +403,124 @@
       </div>
     </section>
 
-    <!-- Section 08: Architecture Matrix, Selector & Reproducibility -->
-    <section id="architecture" class="report-section" aria-labelledby="sec8-title">
+    <!-- Section 08: Polyglot 6-Engine Comparison (RDBMS vs NoSQL vs NewSQL) -->
+    <section id="polyglot" class="report-section" aria-labelledby="sec8-poly-title">
       <div class="section-header">
         <div>
-          <div class="section-num">Section 08 · Architecture Guide, Decision Tool &amp; Reproducibility</div>
-          <h2 id="sec8-title">アーキテクチャ対照表・用途別選定シミュレータ・完全再現条件</h2>
+          <div class="section-num">Section 08 · RDBMS × NoSQL × NewSQL Polyglot Showdown</div>
+          <h2 id="sec8-poly-title">6大データベース横断実測比較（PostgreSQL / MySQL / Redis / MongoDB / CockroachDB / TiDB）</h2>
+        </div>
+        <div class="segmented" role="group" aria-label="カテゴリフィルタ" id="poly-cat-filter">
+          <button type="button" data-cat="all" class="active">全7構成</button>
+          <button type="button" data-cat="RDBMS">RDBMS (2)</button>
+          <button type="button" data-cat="NoSQL">NoSQL (2)</button>
+          <button type="button" data-cat="NewSQL">NewSQL (3)</button>
+        </div>
+      </div>
+      <p class="section-intro">
+        単一ノードRDBMSの2強（<strong>PostgreSQL 16・MySQL 8.0</strong>）に、インメモリKVS（<strong>Redis 7.0</strong>）、ドキュメント型NoSQL（<strong>MongoDB 8.0 / WiredTiger 1GB</strong>）、そして分散SQL型NewSQL（<strong>CockroachDB v25.1［単一ノード＆3ノードローカルRaftクラスター］・TiDB v8.5［PD＋TiKV 1GB＋TiDB分離構成］</strong>）を加えた全6エンジン・7構成を同一マシン・同一55.5万行データセット・1GBキャッシュ予算で実測比較しました。
+      </p>
+
+      <!-- 8-1: Master Leaderboard Table -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">6大DB（7構成）総合実測マトリクス</h3>
+            <p class="panel-sub">RDBMS基準は同一1GBキャッシュ・厳密ACID（Tuned）。NewSQLの分散合意（Raft）コストやNoSQLのメモリ・JOIN特性を一望</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="poly-leaderboard-table"></div>
+      </div>
+
+      <!-- 8-2: Memory Spectrum & OLTP Latency -->
+      <div class="grid-2" style="margin-top: 18px;">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">メモリ消費量＆接続コスト比較</h3>
+              <p class="panel-sub" id="poly-mem-sub">起動直後の実物理メモリ PSS (MB) — 低いほど軽量</p>
+            </div>
+            <div class="segmented" role="group" aria-label="メモリ指標切替" id="poly-mem-switcher">
+              <button type="button" data-mode="idle_fresh" class="active">起動直後</button>
+              <button type="button" data-mode="idle_loaded">50万行後</button>
+              <button type="button" data-mode="per_conn">1接続増分</button>
+              <button type="button" data-mode="connect_ms">接続遅延</button>
+            </div>
+          </div>
+          <div id="poly-memory-panel"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">OLTP 応答時間 ＆ 書込永続性比較</h3>
+              <p class="panel-sub" id="poly-oltp-sub">主キー点参照 p50 レイテンシ (ms) — 低いほど高速</p>
+            </div>
+            <div class="segmented" role="group" aria-label="OLTP指標切替" id="poly-oltp-switcher">
+              <button type="button" data-mode="pk_point_lookup" class="active">PK参照</button>
+              <button type="button" data-mode="secondary_idx_lookup">副索引</button>
+              <button type="button" data-mode="single_insert_acid">ACID書込</button>
+              <button type="button" data-mode="point_update_non_indexed">更新</button>
+              <button type="button" data-mode="bulk_rps">投入速度</button>
+            </div>
+          </div>
+          <div id="poly-oltp-panel"></div>
+        </div>
+      </div>
+
+      <!-- 8-3: Concurrency & Analytical SQL / JSON -->
+      <div class="grid-2" style="margin-top: 18px;">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">並列スループット比較（1 〜 32 クライアント）</h3>
+              <p class="panel-sub" id="poly-conc-sub">Read-Only OLTP (ops/sec) — 全6エンジン同一マルチプロセス負荷</p>
+            </div>
+            <div class="segmented" role="group" aria-label="6大DB並列ワークロード" id="poly-conc-switcher">
+              <button type="button" data-mode="read_only" class="active">Read-Only</button>
+              <button type="button" data-mode="mixed_rw">Mixed R/W</button>
+            </div>
+          </div>
+          <div id="poly-conc-legend" class="poly-legend"></div>
+          <div class="chart-box" id="poly-conc-chart"></div>
+          <div class="callout" id="poly-conc-note"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">分析クエリ・3表JOIN・JSON/BSON 検索比較</h3>
+              <p class="panel-sub" id="poly-ana-sub">50万行注文 × 5万ユーザー × 5千商品 3表JOIN集計 (p50 ms)</p>
+            </div>
+            <div class="segmented" role="group" aria-label="分析クエリ切替" id="poly-ana-switcher">
+              <button type="button" data-mode="q2_join_group" class="active">3表JOIN</button>
+              <button type="button" data-mode="q5_parallel_heavy_agg">全表集計</button>
+              <button type="button" data-mode="q1_count_star">全件COUNT</button>
+              <button type="button" data-mode="json_kv_indexed">JSON索引</button>
+            </div>
+          </div>
+          <div id="poly-analytics-panel"></div>
+        </div>
+      </div>
+
+      <!-- 8-4: Paradigm Matrix -->
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">RDBMS vs NoSQL（KVS / Document）vs NewSQL 設計思想・トレードオフ対照表</h3>
+            <p class="panel-sub">本ベンチマークの実測値から整理した4パラダイムの適材適所</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="poly-paradigm-table"></div>
+      </div>
+    </section>
+
+    <!-- Section 09: Architecture Matrix, Selector & Reproducibility -->
+    <section id="architecture" class="report-section" aria-labelledby="sec9-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 09 · Architecture Guide, Decision Tool &amp; Reproducibility</div>
+          <h2 id="sec9-title">アーキテクチャ対照表・用途別選定シミュレータ・完全再現条件</h2>
         </div>
       </div>
 
@@ -425,7 +546,7 @@
       <div class="panel">
         <div class="panel-head">
           <div>
-            <h3 class="panel-title">12項目 アーキテクチャ・機能比較マトリクス</h3>
+            <h3 class="panel-title">PostgreSQL vs MySQL 12項目 アーキテクチャ・機能比較マトリクス</h3>
             <p class="panel-sub">実測結果と内部実装の対応関係</p>
           </div>
         </div>
@@ -435,8 +556,8 @@
       <div class="panel" style="margin-top: 18px;">
         <div class="panel-head">
           <div>
-            <h3 class="panel-title">ワークロード別 最適DB選定シミュレータ</h3>
-            <p class="panel-sub">あなたのシステムで重視する要件を複数クリックすると、本実測データに基づく推奨エンジンと設計上の注意点を提示します</p>
+            <h3 class="panel-title">ワークロード別 最適DB選定シミュレータ（6大DB対応）</h3>
+            <p class="panel-sub">あなたのシステムで重視する要件を複数クリックすると、RDBMS・NoSQL・NewSQL を含めた実測ベースの推奨構成を提示します</p>
           </div>
           <button type="button" class="icon-btn" id="selector-reset">選択をリセット</button>
         </div>
@@ -448,7 +569,7 @@
         <div class="panel-head">
           <div>
             <h3 class="panel-title">実験環境・実有効パラメータ・再現手順</h3>
-            <p class="panel-sub">全数値は <code>results/benchmark_results.json</code> および <code>results/explain_plans.json</code> から直接描画</p>
+            <p class="panel-sub">全数値は <code>results/benchmark_results.json</code>・<code>results/polyglot_results.json</code>・<code>results/explain_plans.json</code> から直接描画</p>
           </div>
         </div>
         <div id="env-config-panel"></div>
@@ -459,10 +580,11 @@
   <footer class="site-footer">
     <div class="footer-inner">
       <div>
-        <strong>PostgreSQL 16 vs MySQL 8.0 実測ベンチマークレポート</strong> — すべての数値は同一Linuxマシン上の実測ログから自動描画されています。
+        <strong>RDBMS・NoSQL・NewSQL 6大DB実測ベンチマークレポート</strong> — すべての数値は同一Linuxマシン上の実測ログから自動描画されています。
       </div>
       <div>
-        <a href="results/benchmark_results.json" target="_blank" rel="noopener">Raw JSON (Metrics)</a> ·
+        <a href="results/benchmark_results.json" target="_blank" rel="noopener">PG/MySQL JSON</a> ·
+        <a href="results/polyglot_results.json" target="_blank" rel="noopener">6-DB Polyglot JSON</a> ·
         <a href="results/explain_plans.json" target="_blank" rel="noopener">EXPLAIN Plans JSON</a> ·
         <a href="https://github.com/PG-Darksan/postgres-vs-mysql-benchmark" target="_blank" rel="noopener">Source Repository</a>
       </div>
