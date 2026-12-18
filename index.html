@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較レポート</title>
+  <meta name="description" content="PostgreSQL 16とMySQL 8.0を同一Ubuntu Linux環境へ実際にインストールし、応答時間（p50/p95/p99）・実物理メモリ消費量（PSS/USS/Sum-RSS）・接続数スケーリング・同時実行・MVCC肥大化・UUID主キー・分析SQL（EXPLAIN ANALYZE）・JSONB/JSON・ACID永続性を実測データで徹底比較。">
+  <link rel="canonical" href="https://pg-darksan.github.io/postgres-vs-mysql-benchmark/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較レポート">
+  <meta property="og:description" content="PostgreSQL 16とMySQL 8.0を実際にインストールして50万行データセットで実測比較。応答時間分布・PSSメモリ消費・接続拡張・MVCC肥大化・EXPLAIN ANALYZE実行計画まで完全可視化。">
+  <meta property="og:url" content="https://pg-darksan.github.io/postgres-vs-mysql-benchmark/">
+  <meta property="og:locale" content="ja_JP">
+  <meta property="og:image" content="https://pg-darksan.github.io/postgres-vs-mysql-benchmark/ogp.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://pg-darksan.github.io/postgres-vs-mysql-benchmark/ogp.jpg">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700;800&family=Noto+Sans+JP:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較レポート",
+    "description": "PostgreSQL 16とMySQL 8.0を同一Linuxマシンへ実インストールし、応答時間・PSS物理メモリ・接続スケーリング・MVCC・分析クエリ・JSON検索を同一条件で実測比較した技術レポート",
+    "inLanguage": "ja",
+    "url": "https://pg-darksan.github.io/postgres-vs-mysql-benchmark/",
+    "author": {
+      "@type": "Person",
+      "name": "PG-Darksan",
+      "url": "https://github.com/PG-Darksan"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top" aria-label="PostgreSQL vs MySQL Benchmark ホーム">
+        <img src="favicon.svg" alt="" width="26" height="26">
+        <span>DB Benchmark Report</span>
+        <span class="brand-sub">PostgreSQL 16 vs MySQL 8.0</span>
+      </a>
+
+      <div class="topbar-controls">
+        <div class="segmented" role="group" aria-label="計測プロファイル切り替え" id="profile-switcher">
+          <button type="button" data-profile="default" class="active">初期設定 (Default)</button>
+          <button type="button" data-profile="tuned">同一予算 (Tuned 1GB)</button>
+        </div>
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="配色テーマを切り替え">ダーク</button>
+        <a class="icon-btn" href="https://github.com/PG-Darksan/postgres-vs-mysql-benchmark" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </div>
+    </div>
+  </header>
+
+  <nav class="subnav" aria-label="セクションナビゲーション">
+    <div class="subnav-inner" id="section-nav">
+      <a href="#summary" class="active">01 総合サマリー</a>
+      <a href="#oltp">02 応答時間・OLTP</a>
+      <a href="#memory">03 メモリ＆接続拡張</a>
+      <a href="#concurrency">04 同時実行</a>
+      <a href="#storage-mvcc">05 ストレージ・UUID・MVCC</a>
+      <a href="#analytics">06 分析SQL・EXPLAIN</a>
+      <a href="#json-text">07 JSON＆検索</a>
+      <a href="#architecture">08 構造比較＆選定</a>
+    </div>
+  </nav>
+
+  <main id="top" class="container">
+    <!-- Hero -->
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-kicker">EMPIRICAL RDBMS BENCHMARK · REAL INSTALLATION &amp; LINUX /PROC TELEMETRY</div>
+      <h1 id="hero-title">PostgreSQL 16 vs MySQL 8.0 実測パフォーマンス＆メモリ徹底比較</h1>
+      <p class="hero-lead">
+        「プロセス型 vs スレッド型」「Heap＋VACUUM vs クラスタードB+Tree＋Undoログ」「Parallel Query vs 単一スレッド実行」といった設計思想の違いが、実際の<strong>応答時間（p50 / p95 / p99）</strong>と<strong>実物理メモリ消費量（PSS / USS / Sum-RSS）</strong>にどう現れるのか。Ubuntu 24.04環境へ両エンジンを実際にインストールし、同一の55.5万行データセットを<strong>初期インストール設定</strong>と<strong>同一1GBメモリ予算・厳密ACID設定</strong>の2条件で単独稼働・完全実測しました。
+      </p>
+
+      <div class="meta-strip" id="hero-meta-strip">
+        <span>実測データを読み込み中…</span>
+      </div>
+
+      <div class="legend-row" aria-label="エンジン凡例">
+        <span class="legend-item"><span class="swatch pg"></span> PostgreSQL 16.16（プロセス型 / Heap + MVCC + Parallel Query）</span>
+        <span class="legend-item"><span class="swatch my"></span> MySQL 8.0.46 InnoDB（スレッド型 / クラスタードPK + Undoログ）</span>
+      </div>
+
+      <div class="kpi-grid" id="hero-kpi-grid" aria-live="polite"></div>
+    </section>
+
+    <!-- Section 01: Executive Summary Scorecard -->
+    <section id="summary" class="report-section" aria-labelledby="sec1-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 01 · Head-to-Head Summary</div>
+          <h2 id="sec1-title">項目別 勝敗スコアカードと違いの要点</h2>
+        </div>
+        <span class="badge neutral" id="active-profile-badge">表示中: 初期設定 (Default)</span>
+      </div>
+      <p class="section-intro">
+        どちらのデータベースが「絶対的に速い」わけではなく、<strong>内部アーキテクチャのトレードオフ</strong>によって得意・不得意が明確に分かれます。上部バーから「初期設定 (Default)」と「同一予算 (Tuned 1GB)」を切り替えると、ページ全体の全グラフ・数値・実行計画がリアルタイムに切り替わります。
+      </p>
+      <div class="scorecard-grid" id="scorecard-grid"></div>
+    </section>
+
+    <!-- Section 02: OLTP Latency & ACID Durability -->
+    <section id="oltp" class="report-section" aria-labelledby="sec2-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 02 · Response Time &amp; ACID Durability</div>
+          <h2 id="sec2-title">基本OLTP応答時間分布（p50 / p95 / p99）と永続性コミット差</h2>
+        </div>
+        <div class="segmented" role="group" aria-label="応答時間指標の切り替え" id="oltp-metric-switcher">
+          <button type="button" data-metric="p50_ms" class="active">p50 (中央値)</button>
+          <button type="button" data-metric="p95_ms">p95</button>
+          <button type="button" data-metric="p99_ms">p99</button>
+          <button type="button" data-metric="mean_ms">平均 (Mean)</button>
+          <button type="button" data-metric="ops_per_sec">スループット</button>
+        </div>
+      </div>
+      <p class="section-intro">
+        50万行の <code>orders</code> テーブルに対し、主キー参照・範囲スキャン・セカンダリ索引・カバリング索引・単発ACID挿入・バッチ挿入・非索引列/索引列の単一行UPDATEを個別計測しました（すべて TCP <code>127.0.0.1</code> 経由で条件を統一）。
+      </p>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">OLTP 8種ワークロード実測比較</h3>
+            <p class="panel-sub" id="oltp-chart-sub">値が小さいほど高速（ミリ秒・ms）</p>
+          </div>
+        </div>
+        <div class="bar-list bar-grid-2" id="oltp-bars"></div>
+      </div>
+
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">応答時間パーセンタイル詳細テーブル</h3>
+            <p class="panel-sub">全操作の p50 / p95 / p99 (ms) とスループット (ops/sec)</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="oltp-table"></div>
+      </div>
+
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">なぜ単発 ACID INSERT / UPDATE に差が出るのか？ — WAL vs Redo＋Binlog 永続性実測</h3>
+            <p class="panel-sub">単一行コミット500回におけるディスク同期（fsync）方式別のスループットと p50 レイテンシ（Tuned環境）</p>
+          </div>
+        </div>
+        <div id="durability-content"></div>
+      </div>
+    </section>
+
+    <!-- Section 03: Memory Consumption & Connection Scaling -->
+    <section id="memory" class="report-section" aria-labelledby="sec3-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 03 · Memory Architecture &amp; Connection Scaling</div>
+          <h2 id="sec3-title">メモリ消費量と接続数スケーリング（プロセス型 vs スレッド型）</h2>
+        </div>
+        <div class="segmented" role="group" aria-label="接続スケーリング表示モード" id="conn-mode-switcher">
+          <button type="button" data-mode="warm" class="active">Warm (テーブル参照済)</button>
+          <button type="button" data-mode="bare">Bare (SELECT 1のみ)</button>
+          <button type="button" data-mode="threads">プロセス / スレッド数</button>
+        </div>
+      </div>
+      <p class="section-intro">
+        PostgreSQLは<strong>1接続＝1 OSプロセス</strong>、MySQLは<strong>1プロセス＋1接続＝1 OSスレッド</strong>という根本的に異なるメモリモデルを持ちます。Linuxカーネルの <code>/proc/&lt;pid&gt;/smaps_rollup</code> を全サーバープロセスに対して計測し、共有メモリを二重計上しない<strong>真の物理メモリ占有量（PSS）</strong>と、誤解されがちな単純合算 <code>Sum-RSS</code> を区別して可視化しました。
+      </p>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">起動直後〜データ投入後のベースラインメモリ内訳</h3>
+              <p class="panel-sub">PSS（実物理RAM）・USS（固有RAM）・Sum-RSS（単純合算）の比較</p>
+            </div>
+          </div>
+          <div id="memory-baseline-panel"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">同時接続数に対するメモリ増加カーブ</h3>
+              <p class="panel-sub" id="conn-chart-sub">各接続で3テーブル参照を実行後の実物理メモリ (PSS MB)</p>
+            </div>
+          </div>
+          <div class="chart-box" id="conn-scaling-chart"></div>
+          <div id="conn-latency-summary" style="margin-top: 12px;"></div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">実測係数ベース メモリ所要量シミュレータ（逆転ポイント＆PgBouncer効果）</h3>
+            <p class="panel-sub">本ベンチマークで実測したベースメモリおよび 1接続あたり増加量（MB/conn）から所要RAMを推定</p>
+          </div>
+          <label class="icon-btn" style="cursor: pointer;">
+            <input type="checkbox" id="sim-pooler" style="margin: 0;">
+            <span>PostgreSQL に PgBouncer（10:1 集約）を適用</span>
+          </label>
+        </div>
+
+        <div class="sim-controls">
+          <div class="slider-group">
+            <div class="slider-top">
+              <label for="sim-buffer">バッファメモリ予算（shared_buffers / buffer_pool）</label>
+              <output id="sim-buffer-out">512 MB</output>
+            </div>
+            <input type="range" id="sim-buffer" min="128" max="4096" step="128" value="512">
+          </div>
+          <div class="slider-group">
+            <div class="slider-top">
+              <label for="sim-conns">アプリケーション同時接続数</label>
+              <output id="sim-conns-out">120 接続</output>
+            </div>
+            <input type="range" id="sim-conns" min="1" max="800" step="1" value="120">
+          </div>
+        </div>
+
+        <div class="sim-output-grid" id="sim-output-grid"></div>
+        <div id="sim-visual-bars"></div>
+        <div class="callout" id="sim-insight"></div>
+      </div>
+    </section>
+
+    <!-- Section 04: Concurrency Scalability -->
+    <section id="concurrency" class="report-section" aria-labelledby="sec4-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 04 · Concurrency &amp; Tail Latency</div>
+          <h2 id="sec4-title">同時実行スケーリング（1 〜 32 クライアント・4 vCPU）</h2>
+        </div>
+        <div class="segmented" role="group" aria-label="同時実行ワークロード種別" id="conc-mode-switcher">
+          <button type="button" data-mode="read_only" class="active">Read-Only OLTP (読取100%)</button>
+          <button type="button" data-mode="mixed_rw">Mixed OLTP (読70 / 更20 / 挿10)</button>
+        </div>
+      </div>
+      <p class="section-intro">
+        事前接続したワーカープール（1・4・8・16・32スレッド）から各5秒間の負荷を継続投入し、スループット（QPS / TPS）・テールレイテンシ（p50 / p95 / p99）・ピークPSSメモリ・サーバーCPUコア消費量を同時計測しました。
+      </p>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">スループット推移（ops/sec）</h3>
+              <p class="panel-sub">クライアント数 1 → 32 における秒間処理性能</p>
+            </div>
+          </div>
+          <div class="chart-box" id="conc-tps-chart"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">応答時間 p50 / p95 推移（ms）</h3>
+              <p class="panel-sub">実線＝p50（中央値）、破線＝p95（95パーセンタイル）</p>
+            </div>
+          </div>
+          <div class="chart-box" id="conc-lat-chart"></div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">同時実行詳細メトリクス（スループット・遅延・ピークPSS・CPU消費）</h3>
+            <p class="panel-sub">CPU使用量は4コア環境での消費コア数（最大4.00コア）</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="conc-table"></div>
+      </div>
+    </section>
+
+    <!-- Section 05: Storage, UUID PK, and MVCC Bloat -->
+    <section id="storage-mvcc" class="report-section" aria-labelledby="sec5-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 05 · Storage Engine, UUID PK &amp; MVCC Bloat</div>
+          <h2 id="sec5-title">バルクロード・UUID主キー挿入・MVCC肥大化（VACUUM）実測</h2>
+        </div>
+      </div>
+      <p class="section-intro">
+        ストレージ構造の決定的な違い（PostgreSQLの<strong>Heap＋追記型MVCC</strong> vs MySQL InnoDBの<strong>クラスタードB+Tree＋Undoログ</strong>）を、バルクロード・ランダムUUID主キー挿入・6万回集中UPDATEの3実験で直接あぶり出しました。
+      </p>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">50万行バルクロード＆ディスク占有量</h3>
+              <p class="panel-sub"><code>COPY</code> vs <code>LOAD DATA LOCAL INFILE</code> ＋ 7索引構築 ＋ 実容量</p>
+            </div>
+          </div>
+          <div id="bulk-storage-panel"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">連番 BIGINT 主キー vs ランダム UUID 主キー（5万行挿入）</h3>
+              <p class="panel-sub">クラスタード索引のページ分割影響と PostgreSQL ネイティブ <code>UUID</code> 型の効果</p>
+            </div>
+          </div>
+          <div id="uuid-panel"></div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">MVCC 集中UPDATE（非索引列3万回＋索引列3万回）とディスク肥大化・回収挙動</h3>
+            <p class="panel-sub">5万行テーブルのホット3,000行を各10回更新し、HOT更新・デッドタプル肥大化・<code>VACUUM</code>/<code>OPTIMIZE TABLE</code> による回収を実測</p>
+          </div>
+        </div>
+        <div id="mvcc-panel"></div>
+      </div>
+    </section>
+
+    <!-- Section 06: Analytical SQL & EXPLAIN ANALYZE -->
+    <section id="analytics" class="report-section" aria-labelledby="sec6-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 06 · Query Optimizer &amp; Parallel Execution</div>
+          <h2 id="sec6-title">複雑分析クエリと実測 <code>EXPLAIN ANALYZE</code> 実行計画比較</h2>
+        </div>
+      </div>
+      <p class="section-intro">
+        全件 <code>COUNT(*)</code>、3テーブルJOIN＋集計、CTE＋Window関数（RANK＆3ヶ月移動平均）、VIP顧客コホート分析、全表スキャン重集計の5クエリを各5回実行し、両エンジンで<strong>結果行数・集計値が完全一致することを確認</strong>した上で実実行計画を採取しました。
+      </p>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">5種分析クエリ 実行時間比較（中央値 ms・低いほど高速）</h3>
+            <p class="panel-sub">各クエリのピークPSSメモリ・結果行数一致検証付き</p>
+          </div>
+        </div>
+        <div class="bar-list" id="analytics-bars"></div>
+        <div class="callout" id="analytics-insight"></div>
+      </div>
+
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">実測 <code>EXPLAIN ANALYZE</code> 実行計画 並置ビューア</h3>
+            <p class="panel-sub">クエリを選択すると、実際の実行計画（Parallel Worker / Hash Join / Buffers / Actual Time）を比較できます</p>
+          </div>
+        </div>
+        <div class="tab-strip" id="explain-tabs" role="tablist"></div>
+        <div class="callout" id="explain-note" style="margin-top: 0; margin-bottom: 14px;"></div>
+        <div class="explain-grid" id="explain-grid"></div>
+      </div>
+    </section>
+
+    <!-- Section 07: JSON & Full-Text / Substring Search -->
+    <section id="json-text" class="report-section" aria-labelledby="sec7-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 07 · Semi-Structured JSON &amp; Substring Search</div>
+          <h2 id="sec7-title">JSONB＋GIN vs JSON生成列索引 ＆ 50万行テキスト検索比較</h2>
+        </div>
+      </div>
+      <p class="section-intro">
+        50万件の注文に付与した JSON メタデータとテキストメモ（<code>note</code>）に対して、索引なし／索引ありの応答時間・索引構築時間・追加ディスク容量を比較しました。
+      </p>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">JSON キー値検索 ＆ 配列包含検索（50万行）</h3>
+              <p class="panel-sub">PG 単一 <code>GIN (jsonb_path_ops)</code> vs MySQL 生成列B-Tree＋Multi-Valued Index</p>
+            </div>
+          </div>
+          <div id="json-panel"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <h3 class="panel-title">部分一致・全文テキスト検索（50万行）</h3>
+              <p class="panel-sub">PG <code>pg_trgm</code> GIN（任意の <code>LIKE '%...%'</code> を高速化）vs MySQL <code>FULLTEXT</code></p>
+            </div>
+          </div>
+          <div id="text-panel"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 08: Architecture Matrix, Selector & Reproducibility -->
+    <section id="architecture" class="report-section" aria-labelledby="sec8-title">
+      <div class="section-header">
+        <div>
+          <div class="section-num">Section 08 · Architecture Guide, Decision Tool &amp; Reproducibility</div>
+          <h2 id="sec8-title">アーキテクチャ対照表・用途別選定シミュレータ・完全再現条件</h2>
+        </div>
+      </div>
+
+      <div class="arch-compare">
+        <div class="arch-card">
+          <h3><span class="swatch pg"></span> PostgreSQL 16 の本質</h3>
+          <ul class="arch-list">
+            <li><strong>プロセス型＋共有バッファ：</strong> 起動直後は超軽量だが、同時接続数に比例してOSプロセスと固有メモリが増えるため、大規模接続では <code>PgBouncer</code> 等が定石。</li>
+            <li><strong>Heap＋追記型MVCC＋HOT：</strong> ランダムUUID挿入やセカンダリ索引からの直接アクセスに強い一方、索引列への高頻度UPDATEではデッドタプル肥大化と <code>autovacuum</code> 設計が重要。</li>
+            <li><strong>高度なオプティマイザ＆並列クエリ：</strong> 1クエリを複数CPUコアで並列処理でき、Window関数・CTE・Hash/Merge Join・<code>JSONB+GIN</code>・<code>pg_trgm</code>・PostGIS等の拡張性が圧倒的。</li>
+          </ul>
+        </div>
+        <div class="arch-card">
+          <h3><span class="swatch my"></span> MySQL 8.0（InnoDB）の本質</h3>
+          <ul class="arch-list">
+            <li><strong>単一マルチスレッドプロセス：</strong> <code>performance_schema</code> やスレッド構造により起動直後のベースメモリは大きいが、多接続時の1接続あたりメモリ増分が小さく接続コストも軽い。</li>
+            <li><strong>クラスタード主キー＋Undoログ：</strong> 主キー順にデータが物理整列するため主キー参照・範囲スキャンに強く、更新はインプレース＋Undoログ管理でテーブル肥大化やVACUUM運用が不要。</li>
+            <li><strong>高効率OLTP＆エコシステム：</strong> 単発読取・更新が中心のWebアプリや多接続環境で安定動作。一方、分析クエリの並列実行は非対応で、複雑なJSON/部分一致検索には生成列や別索引設計が必要。</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">12項目 アーキテクチャ・機能比較マトリクス</h3>
+            <p class="panel-sub">実測結果と内部実装の対応関係</p>
+          </div>
+        </div>
+        <div class="table-wrap" id="arch-matrix-table"></div>
+      </div>
+
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">ワークロード別 最適DB選定シミュレータ</h3>
+            <p class="panel-sub">あなたのシステムで重視する要件を複数クリックすると、本実測データに基づく推奨エンジンと設計上の注意点を提示します</p>
+          </div>
+          <button type="button" class="icon-btn" id="selector-reset">選択をリセット</button>
+        </div>
+        <div class="priority-chips" id="selector-chips"></div>
+        <div class="rec-box" id="selector-output"></div>
+      </div>
+
+      <div class="panel" style="margin-top: 18px;">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">実験環境・実有効パラメータ・再現手順</h3>
+            <p class="panel-sub">全数値は <code>results/benchmark_results.json</code> および <code>results/explain_plans.json</code> から直接描画</p>
+          </div>
+        </div>
+        <div id="env-config-panel"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div>
+        <strong>PostgreSQL 16 vs MySQL 8.0 実測ベンチマークレポート</strong> — すべての数値は同一Linuxマシン上の実測ログから自動描画されています。
+      </div>
+      <div>
+        <a href="results/benchmark_results.json" target="_blank" rel="noopener">Raw JSON (Metrics)</a> ·
+        <a href="results/explain_plans.json" target="_blank" rel="noopener">EXPLAIN Plans JSON</a> ·
+        <a href="https://github.com/PG-Darksan/postgres-vs-mysql-benchmark" target="_blank" rel="noopener">Source Repository</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

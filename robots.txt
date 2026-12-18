@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://pg-darksan.github.io/postgres-vs-mysql-benchmark/sitemap.xml
